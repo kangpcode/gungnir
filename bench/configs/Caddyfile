@@ -1,0 +1,14 @@
+{
+    admin off
+}
+
+:18082 {
+    root * /srv/www
+    encode gzip
+    try_files {path} {path}/ /index.html
+    file_server
+
+    handle /api/* {
+        reverse_proxy 127.0.0.1:19000
+    }
+}

@@ -1,0 +1,19 @@
+# Gungnirfile for the container image (binds :80 and :443).
+{
+    http_port 80
+    https_port 443
+    auto_https on
+    email ops@example.com
+    cert_dir /var/lib/gungnir/certs
+    admin_port 9180
+    body_limit 10485760
+}
+
+localhost {
+    tls internal
+    compress
+    root /srv/www
+    try_files {path} {path}/ /index.html
+    cache_control "public, max-age=3600"
+    file_server
+}

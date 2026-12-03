@@ -1,0 +1,41 @@
+# Gungnirfile — local development example.
+# Run with:  cargo run -- run -c examples/Gungnirfile.local
+# Then open: http://localhost:8080 (redirects to https://localhost:8443)
+{
+    http_port 8080
+    https_port 8443
+    auto_https on
+    email ops@example.com
+    cert_dir ./certs
+    pid_file ./gungnir.pid
+    admin_port 9180
+    body_limit 10485760
+}
+
+localhost {
+    tls internal
+    compress
+    root examples/www
+    try_files {path} {path}/ /index.html
+    cache_control "public, max-age=3600"
+    header X-Frame-Options DENY
+    header X-Content-Type-Options nosniff
+
+    handle /api/* {
+        reverse_proxy 127.0.0.1:9000 127.0.0.1:9001 {
+            lb_policy least_conn
+            health_check /healthz 10s
+            header_up X-Real-IP {remote_host}
+        }
+    }
+
+    file_server
+}
+
+# A second virtual host matching any subdomain, useful for multi-tenant tests.
+*.local {
+    tls internal
+    root examples/www
+    try_files {path} /index.html
+    file_server
+}

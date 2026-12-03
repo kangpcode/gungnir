@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32" role="img" aria-label="Gungnir">
+  <title>Gungnir favicon</title>
+  <rect width="32" height="32" rx="7" fill="#0B1220"/>
+  <g transform="translate(16 16) scale(0.062) translate(-256 -242)">
+    <path d="M236 200 L256 168 L276 200 L266 440 H246 Z" fill="#E0A94A"/>
+    <path d="M132 352 L256 108 L380 352" fill="none" stroke="#38DEDC" stroke-width="66"
+          stroke-linejoin="miter" stroke-miterlimit="4"/>
+  </g>
+</svg>
