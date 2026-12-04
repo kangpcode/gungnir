@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Gungnir mark">
+  <title>Gungnir mark (monochrome)</title>
+  <!-- Set every fill and stroke to currentColor when inlining, or to one ink for print. -->
+  <path d="M241 200 L256 172 L271 200 L264 440 H248 Z" fill="#0B1220"/>
+  <path d="M132 352 L256 108 L380 352" fill="none" stroke="#0B1220" stroke-width="58"
+        stroke-linecap="butt" stroke-linejoin="miter" stroke-miterlimit="4"/>
+</svg>

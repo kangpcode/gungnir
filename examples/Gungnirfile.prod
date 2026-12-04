@@ -1,0 +1,61 @@
+# Gungnirfile — production example (automatic HTTPS, SPA, reverse proxy, WebSocket).
+{
+	http_port 80
+	https_port 443
+	auto_https on
+	email ops@example.com
+	cert_dir /var/lib/gungnir/certs
+	pid_file /run/gungnir.pid
+	read_timeout 15s
+	write_timeout 60s
+	idle_timeout 120s
+}
+
+# 1. Static website with automatic compression & Cache-Control.
+docs.example.com {
+	tls auto
+	compress
+	root /var/www/docs
+	cache_control "public, max-age=86400, immutable"
+	header X-Content-Type-Options nosniff
+	header X-Frame-Options DENY
+	file_server
+}
+
+# 2. Modern SPA (React/Vue/Svelte) + API reverse proxy + WebSocket.
+app.example.com {
+	tls auto
+	compress
+	root /var/www/app/dist
+	try_files {path} {path}/ /index.html
+	cache_control "public, max-age=3600"
+
+	handle /api/* {
+		reverse_proxy 10.0.1.10:8080 10.0.1.11:8080 10.0.1.12:8080 {
+			lb_policy least_conn
+			health_check /healthz 10s
+			health_timeout 3s
+			header_up X-Real-IP {remote_host}
+		}
+	}
+
+	handle /ws/* {
+		reverse_proxy 10.0.1.20:9000 10.0.1.21:9000 {
+			lb_policy round_robin
+			health_check /ready 5s
+		}
+	}
+
+	file_server
+}
+
+# 3. Pure API gateway.
+api.example.com {
+	tls auto
+	header Strict-Transport-Security "max-age=31536000; includeSubDomains"
+
+	reverse_proxy 127.0.0.1:4001 127.0.0.1:4002 {
+		lb_policy round_robin
+		health_check /health 10s
+	}
+}

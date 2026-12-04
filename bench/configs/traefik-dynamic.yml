@@ -1,0 +1,18 @@
+http:
+  routers:
+    static:
+      rule: Host(`127.0.0.1`)
+      service: static
+    api:
+      rule: PathPrefix(`/api/`)
+      service: api
+
+  services:
+    static:
+      loadBalancer:
+        servers:
+          - url: http://127.0.0.1:18999
+    api:
+      loadBalancer:
+        servers:
+          - url: http://127.0.0.1:19000

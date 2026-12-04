@@ -1,0 +1,30 @@
+:root {
+  color-scheme: dark;
+  font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  display: grid;
+  place-items: center;
+  background: radial-gradient(circle at 30% 20%, #123, #05070b 70%);
+  color: #e6edf7;
+}
+
+main {
+  max-width: 42rem;
+  padding: 2.5rem 2rem;
+  border: 1px solid #1f2b3a;
+  border-radius: 1rem;
+  background: rgba(9, 14, 22, 0.85);
+}
+
+h1 {
+  margin-top: 0;
+  letter-spacing: -0.02em;
+}
+
+#route {
+  color: #8fb7ff;
+}

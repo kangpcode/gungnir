@@ -1,0 +1,38 @@
+# Optional competitor stack for bench/run_bench.sh.
+# Uses host networking so every server reaches the same 127.0.0.1:19000 echo
+# upstream and serves the identical bench/www document root.
+services:
+  gungnir:
+    build: ../..
+    network_mode: host
+    command: ["run", "-c", "/etc/gungnir/Gungnirfile"]
+
+  nginx:
+    image: nginx:1.27-alpine
+    network_mode: host
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+      - ../www:/srv/www:ro
+
+  caddy:
+    image: caddy:2.8-alpine
+    network_mode: host
+    command: ["caddy", "run", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"]
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ../www:/srv/www:ro
+
+  traefik:
+    image: traefik:v3.1
+    network_mode: host
+    command: ["--configFile=/etc/traefik/traefik.yml"]
+    volumes:
+      - ./traefik.yml:/etc/traefik/traefik.yml:ro
+      - ./traefik-dynamic.yml:/etc/traefik/dynamic.yml:ro
+
+  apache:
+    image: httpd:2.4-alpine
+    network_mode: host
+    volumes:
+      - ./httpd.conf:/usr/local/apache2/conf/httpd.conf:ro
+      - ../www:/srv/www:ro
