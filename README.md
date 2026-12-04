@@ -201,6 +201,10 @@ src/dataplane/     AppState pipeline, Router (ArcSwap), static_files, proxy, bal
 `gungnir_request_duration_seconds` (histogram) and
 `gungnir_upstream_healthy{upstream}` / `gungnir_upstream_active_connections`.
 
+Liveness and readiness probes are available on every listener and on the admin
+port: `GET /healthz` always returns `200 ok`, while `GET /readyz` returns `200 ready`
+normally and `503 not ready` once the process has started draining on shutdown.
+
 Every response carries `Server: gungnir` and `X-Request-Id`. A client-supplied
 `X-Request-Id` (up to 64 printable ASCII characters) is preserved, otherwise one
 is generated.

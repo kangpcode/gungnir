@@ -85,6 +85,7 @@ async fn run_async(config_path: &Path, pid_override: Option<PathBuf>) -> Result<
         }
     }
 
+    state.draining.store(true, Ordering::Relaxed);
     if let Some(renewal) = &renewal {
         renewal.abort();
     }

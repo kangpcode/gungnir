@@ -2,7 +2,7 @@
 
 use std::convert::Infallible;
 use std::path::Path;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -1374,4 +1374,31 @@ async fn spawn_unix_upstream(socket: &std::path::Path, label: &'static str) -> (
             });
         }
     });
+}
+
+#[tokio::test]
+async fn healthz_and_readyz_report_draining_state() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let http = free_port();
+    let config = format!(
+        "{{\n http_port {http}\n https_port {}\n admin_port {}\n auto_https off\n cert_dir {}\n}}\nlocalhost {{\n tls off\n root {}\n file_server\n}}\n",
+        free_port(),
+        free_port(),
+        dir.path().join("certs").display(),
+        dir.path().display()
+    );
+    let server = start(&config).await;
+
+    let health = request(server.http_port, "GET", "/healthz", "localhost", &[], None).await;
+    assert_eq!(health.status, StatusCode::OK);
+    assert_eq!(health.body, Bytes::from("ok\n"));
+
+    let ready = request(server.http_port, "GET", "/readyz", "localhost", &[], None).await;
+    assert_eq!(ready.status, StatusCode::OK);
+    assert_eq!(ready.body, Bytes::from("ready\n"));
+
+    server.state.draining.store(true, Ordering::Relaxed);
+    let draining = request(server.http_port, "GET", "/readyz", "localhost", &[], None).await;
+    assert_eq!(draining.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(draining.body, Bytes::from("not ready\n"));
 }

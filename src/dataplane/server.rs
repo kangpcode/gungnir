@@ -349,8 +349,16 @@ async fn accept_admin(
 }
 
 fn admin_response(state: &AppState, req: &Request<Incoming>) -> Response<ResponseBody> {
-    if req.uri().path() != "/metrics" && req.uri().path() != "/" {
-        return text_response(http::StatusCode::NOT_FOUND, "not found");
+    match req.uri().path() {
+        "/healthz" => return text_response(http::StatusCode::OK, "ok"),
+        "/readyz" => {
+            if state.draining.load(std::sync::atomic::Ordering::Relaxed) {
+                return text_response(http::StatusCode::SERVICE_UNAVAILABLE, "not ready");
+            }
+            return text_response(http::StatusCode::OK, "ready");
+        }
+        "/metrics" | "/" => {}
+        _ => return text_response(http::StatusCode::NOT_FOUND, "not found"),
     }
     let router = state.router.load();
     let body = state.metrics.render(&router);

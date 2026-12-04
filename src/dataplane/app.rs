@@ -53,6 +53,8 @@ pub struct AppState {
     pub trusted_proxies: Arc<ArcSwap<Vec<IpNet>>>,
     /// Whether per-request access lines are emitted (off by default).
     pub access_log: Arc<AtomicBool>,
+    /// Set while the server is draining in-flight requests on shutdown.
+    pub draining: Arc<AtomicBool>,
     pub cache: Arc<ArcSwap<Cache>>,
 }
 
@@ -78,6 +80,7 @@ impl AppState {
             https_port: config.global.https_port,
             trusted_proxies: Arc::new(ArcSwap::from_pointee(config.global.trusted_proxies.clone())),
             access_log: Arc::new(AtomicBool::new(config.global.access_log)),
+            draining: Arc::new(AtomicBool::new(false)),
         }))
     }
 
@@ -104,6 +107,25 @@ impl AppState {
             String::new()
         };
         let request_id = request_id(req.headers());
+
+        let request_path = req.uri().path();
+        if request_path == "/healthz" {
+            let response = text_response(StatusCode::OK, "ok");
+            self.metrics.record_status(StatusCode::OK.as_u16());
+            return attach_identifiers(response, &request_id);
+        }
+        if request_path == "/readyz" {
+            let draining = self.draining.load(Ordering::Relaxed);
+            let (status, body) = if draining {
+                (StatusCode::SERVICE_UNAVAILABLE, "not ready")
+            } else {
+                (StatusCode::OK, "ready")
+            };
+            let response = text_response(status, body);
+            self.metrics.record_status(status.as_u16());
+            return attach_identifiers(response, &request_id);
+        }
+
         let trusted = self.trusted_proxies.load_full();
         let client = forwarded::client_ip(remote.ip(), req.headers(), &trusted);
 
