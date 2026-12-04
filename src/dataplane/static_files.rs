@@ -1,5 +1,6 @@
-//! Static file engine: path sanitisation, SPA `try_files`, ETag/304,
-//! pre-compressed sidecars and on-the-fly gzip/brotli.
+//! Static file engine: path sanitisation, SPA `try_files`, ETag/Last-Modified
+//! validation, byte-range requests, pre-compressed sidecars and on-the-fly
+//! gzip/brotli.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -12,13 +13,25 @@ use http::header::{self, HeaderValue};
 use http::{Method, Request, Response, StatusCode};
 use percent_encoding::percent_decode_str;
 
-use crate::dataplane::cache::{Cache, CachedResponse};
+use crate::dataplane::cache::{
+    http_date_from_secs, secs_from_http_date, Cache, CachedResponse,
+};
 use crate::dataplane::metrics::Metrics;
 use crate::dataplane::router::{CompiledSite, StaticRoute};
 use crate::dataplane::{body_empty, body_full, text_response, ResponseBody};
 
 const DEFAULT_CACHE_TTL: Duration = Duration::from_secs(30);
 const MIN_COMPRESS_BYTES: usize = 256;
+
+/// How a `Range` header maps onto a representation of `len` bytes.
+enum RangeOutcome {
+    /// No usable range: serve the whole representation.
+    Full,
+    /// A satisfiable inclusive range `[start, end]`.
+    Partial(u64, u64),
+    /// A syntactically valid but unsatisfiable range (HTTP 416).
+    Unsatisfiable,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Encoding {
@@ -70,6 +83,21 @@ pub async fn serve<B>(
     let if_none_match = req
         .headers()
         .get(header::IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let if_modified_since = req
+        .headers()
+        .get(header::IF_MODIFIED_SINCE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let range_header = req
+        .headers()
+        .get(header::RANGE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let if_range = req
+        .headers()
+        .get(header::IF_RANGE)
         .and_then(|value| value.to_str().ok())
         .map(str::to_string);
 
