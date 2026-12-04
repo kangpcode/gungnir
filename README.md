@@ -129,6 +129,9 @@ contain `{remote_host}`, `{remote_addr}`, `{host}` and `{scheme}`.
 Upstream addresses may use `http://`, `https://` or `unix:` (for example
 `reverse_proxy https://10.0.0.1:8443` or `reverse_proxy unix:/run/app.sock`);
 bare `host:port` keeps the default plain HTTP/1.1 behaviour.
+HTTPS upstreams verify certificates against the Mozilla root store by default;
+add `tls_verify off` inside the `reverse_proxy` block only for trusted
+local/self-signed upstreams.
 
 `X-Forwarded-For`, `X-Forwarded-Proto` and `X-Forwarded-Host` are rebuilt on
 every request. A client-supplied `X-Forwarded-For` is discarded unless the

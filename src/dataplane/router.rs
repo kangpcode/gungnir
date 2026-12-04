@@ -230,8 +230,13 @@ fn compile_proxy(proxy: &ProxyConfig) -> Result<ProxyRoute> {
         return Err(anyhow!("reverse_proxy needs at least one upstream"));
     }
     let policy = proxy.lb_policy;
-    let balancer = Balancer::build(policy, &proxy.upstreams, proxy.health_check.as_ref())
-        .map_err(|err| anyhow!("{err}"))?;
+    let balancer = Balancer::build(
+        policy,
+        &proxy.upstreams,
+        proxy.health_check.as_ref(),
+        proxy.upstream_tls_verify,
+    )
+    .map_err(|err| anyhow!("{err}"))?;
     Ok(ProxyRoute {
         balancer: Arc::new(balancer),
         header_up: proxy.header_up.clone(),

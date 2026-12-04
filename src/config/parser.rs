@@ -605,6 +605,9 @@ fn apply_proxy_option(proxy: &mut ProxyConfig, dir: &Directive) -> Result<bool, 
             let name = expect_arg(dir, 0, "header_up <name> <value>")?.to_string();
             proxy.header_up.push((name, dir.args[1..].join(" ")));
         }
+        "tls_verify" => {
+            proxy.upstream_tls_verify = parse_on_off(dir)?;
+        }
         _ => return Ok(false),
     }
     Ok(true)

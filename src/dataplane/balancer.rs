@@ -20,6 +20,8 @@ pub struct Backend {
     pub port: u16,
     /// Whether the upstream is reached over TLS (`https://`).
     pub tls: bool,
+    /// Whether the upstream TLS certificate is verified (ignored for non-TLS).
+    pub tls_verify: bool,
     /// Unix domain socket path, when the upstream is a `unix:` target.
     pub unix_socket: Option<PathBuf>,
     active: AtomicUsize,
@@ -29,14 +31,15 @@ pub struct Backend {
 
 impl Backend {
     pub fn new(host: String, port: u16) -> Arc<Self> {
-        Self::new_tcp(host, port, false)
+        Self::new_tcp(host, port, false, true)
     }
 
-    pub fn new_tcp(host: String, port: u16, tls: bool) -> Arc<Self> {
+    pub fn new_tcp(host: String, port: u16, tls: bool, tls_verify: bool) -> Arc<Self> {
         Arc::new(Self {
             host,
             port,
             tls,
+            tls_verify,
             unix_socket: None,
             active: AtomicUsize::new(0),
             healthy: AtomicBool::new(true),
@@ -49,6 +52,7 @@ impl Backend {
             host: path.display().to_string(),
             port: 0,
             tls: false,
+            tls_verify: true,
             unix_socket: Some(path),
             active: AtomicUsize::new(0),
             healthy: AtomicBool::new(true),
@@ -58,7 +62,7 @@ impl Backend {
 
     /// Parses an upstream specification such as `10.0.0.1:8080`,
     /// `https://10.0.0.1:8443` or `unix:/run/app.sock`.
-    pub fn parse(upstream: &str) -> Result<Arc<Self>> {
+    pub fn parse(upstream: &str, tls_verify: bool) -> Result<Arc<Self>> {
         let raw = upstream.trim();
         if let Some(rest) = raw.strip_prefix("unix:") {
             let path = rest.strip_prefix("//").unwrap_or(rest);
@@ -72,7 +76,7 @@ impl Backend {
         let tls = raw.starts_with("https://");
         let (host, port) = split_upstream(raw)
             .ok_or_else(|| anyhow!("invalid upstream `{upstream}` (expected host:port)"))?;
-        Ok(Self::new_tcp(host, port, tls))
+        Ok(Self::new_tcp(host, port, tls, tls_verify))
     }
 
     pub fn address(&self) -> String {
@@ -127,14 +131,25 @@ impl Backend {
         let _ = tcp.set_nodelay(true);
         if self.tls {
             let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
-            let config = rustls::ClientConfig::builder_with_provider(provider.clone())
-                .with_safe_default_protocol_versions()
-                .map_err(|err| format!("tls protocol versions: {err}"))?
-                .dangerous()
-                .with_custom_certificate_verifier(std::sync::Arc::new(NoVerify {
-                    provider: provider.clone(),
-                }))
-                .with_no_client_auth();
+            let config = if self.tls_verify {
+                let root_store = rustls::RootCertStore::from_iter(
+                    webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
+                );
+                rustls::ClientConfig::builder_with_provider(provider.clone())
+                    .with_safe_default_protocol_versions()
+                    .map_err(|err| format!("tls protocol versions: {err}"))?
+                    .with_root_certificates(root_store)
+                    .with_no_client_auth()
+            } else {
+                rustls::ClientConfig::builder_with_provider(provider.clone())
+                    .with_safe_default_protocol_versions()
+                    .map_err(|err| format!("tls protocol versions: {err}"))?
+                    .dangerous()
+                    .with_custom_certificate_verifier(std::sync::Arc::new(NoVerify {
+                        provider: provider.clone(),
+                    }))
+                    .with_no_client_auth()
+            };
             let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config));
             let server_name = if let Ok(ip) = self.host.parse::<std::net::IpAddr>() {
                 rustls::pki_types::ServerName::IpAddress(ip.into())
@@ -230,10 +245,11 @@ impl Balancer {
         policy: LbPolicy,
         upstreams: &[String],
         health_check: Option<&HealthCheck>,
+        tls_verify: bool,
     ) -> Result<Self> {
         let mut backends = Vec::with_capacity(upstreams.len());
         for upstream in upstreams {
-            backends.push(Backend::parse(upstream).with_context(|| upstream.clone())?);
+            backends.push(Backend::parse(upstream, tls_verify).with_context(|| upstream.clone())?);
         }
         if backends.is_empty() {
             return Err(anyhow!("balancer needs at least one upstream"));
@@ -337,9 +353,9 @@ async fn probe(backend: &Backend, path: &str) -> bool {
     code < 500
 }
 
-/// Certificate verifier that accepts any server certificate. Upstream TLS is
-/// used for transport encryption; verification against a configured trust
-/// store is not implemented yet.
+/// Certificate verifier that accepts any server certificate. This is the
+/// *insecure* mode used only when `tls_verify off` is configured for an
+/// upstream; it provides transport encryption but no authenticity.
 #[derive(Debug)]
 struct NoVerify {
     provider: std::sync::Arc<rustls::crypto::CryptoProvider>,
@@ -517,6 +533,7 @@ mod tests {
             LbPolicy::RoundRobin,
             &["127.0.0.1:9001".into(), "127.0.0.1:9002".into()],
             None,
+            true,
         )
         .unwrap();
         let first = balancer.pick().unwrap();
@@ -532,6 +549,7 @@ mod tests {
             LbPolicy::LeastConn,
             &["127.0.0.1:9001".into(), "127.0.0.1:9002".into()],
             None,
+            true,
         )
         .unwrap();
         let busy = balancer.pick().unwrap();
@@ -548,6 +566,7 @@ mod tests {
             LbPolicy::RoundRobin,
             &["127.0.0.1:9001".into(), "127.0.0.1:9002".into()],
             None,
+            true,
         )
         .unwrap();
         balancer.backends()[0]
@@ -561,6 +580,6 @@ mod tests {
 
     #[test]
     fn invalid_upstream_is_rejected() {
-        assert!(Balancer::build(LbPolicy::RoundRobin, &["nope".into()], None).is_err());
+        assert!(Balancer::build(LbPolicy::RoundRobin, &["nope".into()], None, true).is_err());
     }
 }

@@ -144,7 +144,8 @@ fn format_proxy(out: &mut String, indent: &str, proxy: &ProxyConfig) {
     let _ = write!(out, "{indent}reverse_proxy {}", proxy.upstreams.join(" "));
     let has_block = proxy.lb_policy != LbPolicy::RoundRobin
         || proxy.health_check.is_some()
-        || !proxy.header_up.is_empty();
+        || !proxy.header_up.is_empty()
+        || !proxy.upstream_tls_verify;
     if !has_block {
         out.push('\n');
         return;
@@ -162,6 +163,9 @@ fn format_proxy(out: &mut String, indent: &str, proxy: &ProxyConfig) {
     }
     for (name, value) in &proxy.header_up {
         let _ = writeln!(out, "{inner}header_up {name} {}", quote_if_needed(value));
+    }
+    if !proxy.upstream_tls_verify {
+        let _ = writeln!(out, "{inner}tls_verify off");
     }
     let _ = writeln!(out, "{indent}}}");
 }

@@ -201,6 +201,9 @@ pub struct ProxyConfig {
     pub lb_policy: LbPolicy,
     pub health_check: Option<HealthCheck>,
     pub header_up: Vec<(String, String)>,
+    /// Verify upstream TLS certificates (on by default). Disable only for
+    /// trusted local/self-signed upstreams.
+    pub upstream_tls_verify: bool,
 }
 
 impl Default for ProxyConfig {
@@ -210,6 +213,7 @@ impl Default for ProxyConfig {
             lb_policy: LbPolicy::RoundRobin,
             health_check: None,
             header_up: Vec::new(),
+            upstream_tls_verify: true,
         }
     }
 }

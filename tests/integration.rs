@@ -1250,7 +1250,7 @@ async fn proxies_https_upstreams() {
         &dir.path().join("certs"),
         1_000_000,
         &format!(
-            "localhost {{\n tls off\n handle /api/* {{\n  reverse_proxy https://127.0.0.1:{upstream}\n }}\n}}\n"
+            "localhost {{\n tls off\n handle /api/* {{\n  reverse_proxy https://127.0.0.1:{upstream} {{\n   tls_verify off\n  }}\n }}\n}}\n"
         ),
     );
     let server = start(&config).await;
