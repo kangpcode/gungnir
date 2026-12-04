@@ -25,6 +25,10 @@ use crate::dataplane::{body_empty, body_full, text_response, BoxError, ResponseB
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_CACHED_PROXY_BODY: usize = 8 * 1024 * 1024;
 const RESPONSE_HEAD_LIMIT: usize = 16 * 1024;
+/// A client must finish uploading the request body within this window; slow
+/// uploads are rejected instead of holding a connection (and an upstream
+/// connection slot) open indefinitely.
+const REQUEST_BODY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Shared upstream HTTP client with a keep-alive connection pool.
 #[derive(Clone, Debug)]
@@ -72,6 +76,9 @@ where
     let (parts, body) = req.into_parts();
     let body = match collect_limited(body, ctx.body_limit).await {
         Ok(body) => body,
+        Err(StatusCode::REQUEST_TIMEOUT) => {
+            return text_response(StatusCode::REQUEST_TIMEOUT, "request body timed out")
+        }
         Err(status) => return text_response(status, "request body too large"),
     };
 
@@ -344,16 +351,35 @@ where
     B: hyper::body::Body,
     B::Error: Into<crate::dataplane::BoxError>,
 {
-    let collected = http_body_util::Limited::new(body, limit as usize)
-        .collect()
-        .await
-        .map_err(|err| {
-            if err.is::<http_body_util::LengthLimitError>() {
-                StatusCode::PAYLOAD_TOO_LARGE
-            } else {
-                StatusCode::BAD_REQUEST
-            }
-        })?;
+    collect_limited_within(body, limit, REQUEST_BODY_TIMEOUT).await
+}
+
+async fn collect_limited_within<B>(
+    body: B,
+    limit: u64,
+    timeout: Duration,
+) -> Result<Bytes, StatusCode>
+where
+    B: hyper::body::Body,
+    B::Error: Into<crate::dataplane::BoxError>,
+{
+    let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+    let collected = tokio::time::timeout(
+        timeout,
+        http_body_util::Limited::new(body, limit).collect(),
+    )
+    .await;
+    let collected = match collected {
+        Ok(collected) => collected,
+        Err(_) => return Err(StatusCode::REQUEST_TIMEOUT),
+    };
+    let collected = collected.map_err(|err| {
+        if err.is::<http_body_util::LengthLimitError>() {
+            StatusCode::PAYLOAD_TOO_LARGE
+        } else {
+            StatusCode::BAD_REQUEST
+        }
+    })?;
     Ok(collected.to_bytes())
 }
 
@@ -529,5 +555,34 @@ mod tests {
             HeaderValue::from_static("no-store, max-age=120"),
         );
         assert_eq!(cacheable_ttl(&headers), None);
+    }
+
+    /// A body that never yields: used to prove slow uploads are cut off.
+    struct PendingBody;
+
+    impl hyper::body::Body for PendingBody {
+        type Data = Bytes;
+        type Error = crate::dataplane::BoxError;
+
+        fn poll_frame(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, Self::Error>>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    #[tokio::test]
+    async fn slow_body_is_rejected_with_timeout() {
+        let outcome =
+            collect_limited_within(PendingBody, 1_000, Duration::from_millis(50)).await;
+        assert_eq!(outcome, Err(StatusCode::REQUEST_TIMEOUT));
+    }
+
+    #[tokio::test]
+    async fn oversized_body_is_rejected() {
+        let body = Full::new(Bytes::from(vec![0u8; 64]));
+        let outcome = collect_limited_within(body, 16, Duration::from_secs(5)).await;
+        assert_eq!(outcome, Err(StatusCode::PAYLOAD_TOO_LARGE));
     }
 }
