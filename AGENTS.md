@@ -115,78 +115,78 @@ app.example.com {
 Kerjakan secara berurutan fase demi fase. Perbarui status checklist setelah lulus Verification Gate di setiap fase.
 
 ## Fase 0 — Inisialisasi Proyek & Fondasi Build
-- [ ] Inisialisasi workspace Cargo (`Cargo.toml`) dengan profile `[profile.release]` (`opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `strip = true`).
-- [ ] Buat struktur direktori modular: `src/main.rs`, `src/lib.rs`, `src/config/`, `src/controlplane/`, `src/dataplane/`, `tests/`, `examples/`, `bench/`.
-- [ ] Siapkan `Makefile` (target: `build`, `test`, `lint`, `validate`, `run`, `reload`, `bench`, `clean`).
-- [ ] Konfigurasi `tracing` & `tracing-subscriber` (mendukung output teks human-readable dan `--json`).
-- [ ] **Gate 0:** `cargo check` dan `cargo clippy -- -D warnings` lulus bersih.
+- [x] Inisialisasi workspace Cargo (`Cargo.toml`) dengan profile `[profile.release]` (`opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `strip = true`).
+- [x] Buat struktur direktori modular: `src/main.rs`, `src/lib.rs`, `src/config/`, `src/controlplane/`, `src/dataplane/`, `tests/`, `examples/`, `bench/`.
+- [x] Siapkan `Makefile` (target: `build`, `test`, `lint`, `validate`, `run`, `reload`, `bench`, `clean`).
+- [x] Konfigurasi `tracing` & `tracing-subscriber` (mendukung output teks human-readable dan `--json`).
+- [x] **Gate 0:** `cargo check` dan `cargo clippy -- -D warnings` lulus bersih.
 
 ## Fase 1 — Parser `Gungnirfile`, Validator & CLI
-- [ ] Implementasikan AST (`src/config/ast.rs`): `Config`, `GlobalConfig`, `SiteConfig`, `TlsMode`, `RouteConfig`, `StaticConfig`, `ProxyConfig`, `LbPolicy`.
-- [ ] Implementasikan Lexer (`src/config/lexer.rs`) dengan tracking `(line, col)`, dukungan komentar `#`, string berpetik (`"..."`, `'...'`), blok `{ }`, dan placeholder `{path}`.
-- [ ] Implementasikan Recursive-Descent Parser (`src/config/parser.rs`) untuk blok global, blok site, `handle` / `handle_path`, `reverse_proxy`, `file_server`, `root`, `try_files`, `tls`, `compress`, `header`, `cache_control`.
-- [ ] Implementasikan Validator semantik (`src/config/validator.rs`): cek konflik port, duplikasi host, validitas URI upstream, keberadaan `root` pada static route, dan validitas `lb_policy`.
-- [ ] Implementasikan CLI (`src/main.rs`) menggunakan `clap` untuk `run`, `reload`, `validate`, `fmt`, dan `version`.
-- [ ] Tulis minimal 10 unit test (kasus valid, syntax error dengan nomor baris, duplicate host, invalid upstream, invalid LB policy).
-- [ ] **Gate 1:** Seluruh unit test config lulus dan `gungnir validate -c examples/Gungnirfile.local` mengembalikan exit code `0`.
+- [x] Implementasikan AST (`src/config/ast.rs`): `Config`, `GlobalConfig`, `SiteConfig`, `TlsMode`, `RouteConfig`, `StaticConfig`, `ProxyConfig`, `LbPolicy`.
+- [x] Implementasikan Lexer (`src/config/lexer.rs`) dengan tracking `(line, col)`, dukungan komentar `#`, string berpetik (`"..."`, `'...'`), blok `{ }`, dan placeholder `{path}`.
+- [x] Implementasikan Recursive-Descent Parser (`src/config/parser.rs`) untuk blok global, blok site, `handle` / `handle_path`, `reverse_proxy`, `file_server`, `root`, `try_files`, `tls`, `compress`, `header`, `cache_control`.
+- [x] Implementasikan Validator semantik (`src/config/validator.rs`): cek konflik port, duplikasi host, validitas URI upstream, keberadaan `root` pada static route, dan validitas `lb_policy`.
+- [x] Implementasikan CLI (`src/main.rs`) menggunakan `clap` untuk `run`, `reload`, `validate`, `fmt`, dan `version`.
+- [x] Tulis minimal 10 unit test (kasus valid, syntax error dengan nomor baris, duplicate host, invalid upstream, invalid LB policy).
+- [x] **Gate 1:** Seluruh unit test config lulus dan `gungnir validate -c examples/Gungnirfile.local` mengembalikan exit code `0`.
 
 ## Fase 2 — Data Plane: Static File Engine & Smart Routing (Pengganti `.htaccess`)
-- [ ] Implementasikan `Router` immutable (`src/dataplane/router.rs`) dengan normalisasi host virtual & *longest-prefix path matching*.
-- [ ] Implementasikan `StaticHandler` (`src/dataplane/static_files.rs`):
-  - [ ] Sanitasi path & proteksi *directory traversal* (`..`, symlink escape).
-  - [ ] Engine `try_files` native (`{path}`, `{path}/`, `/index.html`) untuk React/Vue/Svelte SPA.
-  - [ ] Generasi `ETag` lemah (`W/"mtime-size"`) + respons `304 Not Modified` untuk `If-None-Match`.
-  - [ ] Header `Cache-Control`, `Vary: Accept-Encoding`, dan `Content-Type` otomatis.
-  - [ ] Negosiasi file *pre-compressed* sidecar (`.br`, `.gz`) + kompresi Gzip/Brotli *on-the-fly* untuk MIME compressible (`>= 256 byte`).
-- [ ] Tulis integration test: SPA deep-route fallback, path traversal rejection (`404`), `ETag` -> `304`, dan verifikasi payload Gzip.
-- [ ] **Gate 2:** Seluruh test static serving lulus tanpa warning.
+- [x] Implementasikan `Router` immutable (`src/dataplane/router.rs`) dengan normalisasi host virtual & *longest-prefix path matching*.
+- [x] Implementasikan `StaticHandler` (`src/dataplane/static_files.rs`):
+  - [x] Sanitasi path & proteksi *directory traversal* (`..`, symlink escape).
+  - [x] Engine `try_files` native (`{path}`, `{path}/`, `/index.html`) untuk React/Vue/Svelte SPA.
+  - [x] Generasi `ETag` lemah (`W/"mtime-size"`) + respons `304 Not Modified` untuk `If-None-Match`.
+  - [x] Header `Cache-Control`, `Vary: Accept-Encoding`, dan `Content-Type` otomatis.
+  - [x] Negosiasi file *pre-compressed* sidecar (`.br`, `.gz`) + kompresi Gzip/Brotli *on-the-fly* untuk MIME compressible (`>= 256 byte`).
+- [x] Tulis integration test: SPA deep-route fallback, path traversal rejection (`404`), `ETag` -> `304`, dan verifikasi payload Gzip.
+- [x] **Gate 2:** Seluruh test static serving lulus tanpa warning.
 
 ## Fase 3 — Data Plane: High-Performance Reverse Proxy, Load Balancer & WebSocket
-- [ ] Implementasikan `LoadBalancer` (`src/dataplane/balancer.rs`):
-  - [ ] Algoritma **Round Robin** berbasis `AtomicUsize` (lock-free).
-  - [ ] Algoritma **Least Connections** dengan RAII `BackendGuard` (`Drop` otomatis mengurangi *active connections*).
-  - [ ] *Active Health Checker* asinkron di background (`tokio::spawn` + `watch::channel` untuk stop otomatis saat `Drop`).
-  - [ ] *Passive Circuit Breaking*: tandai upstream tidak sehat jika koneksi gagal.
-- [ ] Implementasikan `ProxyHandler` (`src/dataplane/proxy.rs`) di atas `hyper-util::client::legacy::Client`:
-  - [ ] Connection pooling (`pool_max_idle_per_host`, TCP `nodelay`, TCP `keepalive`).
-  - [ ] Dukungan HTTP/1.1 & HTTP/2 upstream serta penerusan header `X-Forwarded-*` & `header_up`.
-  - [ ] Deteksi `Upgrade: websocket` -> teruskan `101 Switching Protocols` + *bidirectional tunnel* via `tokio::io::copy_bidirectional`.
-- [ ] Tulis integration test: distribusi Round Robin 50/50, Least Connections pada backend lambat, failover saat 1 backend dimatikan, dan echo test WebSocket melalui proxy.
-- [ ] **Gate 3:** Seluruh test proxy, LB, health check, dan WebSocket lulus 100%.
+- [x] Implementasikan `LoadBalancer` (`src/dataplane/balancer.rs`):
+  - [x] Algoritma **Round Robin** berbasis `AtomicUsize` (lock-free).
+  - [x] Algoritma **Least Connections** dengan RAII `BackendGuard` (`Drop` otomatis mengurangi *active connections*).
+  - [x] *Active Health Checker* asinkron di background (`tokio::spawn` + `watch::channel` untuk stop otomatis saat `Drop`).
+  - [x] *Passive Circuit Breaking*: tandai upstream tidak sehat jika koneksi gagal.
+- [x] Implementasikan `ProxyHandler` (`src/dataplane/proxy.rs`) di atas `hyper-util::client::legacy::Client`:
+  - [x] Connection pooling (`pool_max_idle_per_host`, TCP `nodelay`, TCP `keepalive`).
+  - [x] Dukungan HTTP/1.1 & HTTP/2 upstream serta penerusan header `X-Forwarded-*` & `header_up`.
+  - [x] Deteksi `Upgrade: websocket` -> teruskan `101 Switching Protocols` + *bidirectional tunnel* via `tokio::io::copy_bidirectional`.
+- [x] Tulis integration test: distribusi Round Robin 50/50, Least Connections pada backend lambat, failover saat 1 backend dimatikan, dan echo test WebSocket melalui proxy.
+- [x] **Gate 3:** Seluruh test proxy, LB, health check, dan WebSocket lulus 100%.
 
 ## Fase 4 — Control Plane: Automatic HTTPS, Dynamic SNI & Zero-Downtime Hot Reload
-- [ ] Implementasikan `TlsManager` (`src/controlplane/tls.rs`) mengimplementasikan `rustls::server::ResolvesServerCert`:
-  - [ ] Cache sertifikat in-memory + penyimpanan persisten di `cert_dir`.
-  - [ ] Pemuatan sertifikat PEM kustom (`tls cert.pem key.pem`).
-  - [ ] Generasi sertifikat lokal ECDSA P-256 otomatis via `rcgen` untuk `localhost`, `.local`, dan `tls internal`.
-  - [ ] Integrasi ACME v2 (`instant-acme`) dengan HTTP-01 challenge store (`/.well-known/acme-challenge/<token>`) + background auto-renewal loop (perbarui < 30 hari sebelum kedaluwarsa).
-- [ ] Implementasikan `Server` (`src/dataplane/server.rs`):
-  - [ ] Port HTTP (`:80`) melayani ACME HTTP-01 dan melakukan redirect `308 Permanent Redirect` ke HTTPS saat `auto_https on`.
-  - [ ] Port HTTPS (`:443`) melayani TLS dengan ALPN `h2` dan `http/1.1`.
-  - [ ] Penyimpanan router menggunakan `Arc<ArcSwap<Router>>`.
-- [ ] Implementasikan `Controller` (`src/controlplane/controller.rs`):
-  - [ ] Penulisan & pembersihan PID file otomatis.
-  - [ ] Handler `SIGHUP`: parse -> validate -> compile `Router` baru -> update `TlsManager` -> `ArcSwap::store()` (rollback otomatis jika config baru error).
-  - [ ] Handler `SIGINT`/`SIGTERM`: hentikan accept koneksi baru dan *graceful drain* request aktif.
-- [ ] Tulis integration test: HTTP -> HTTPS 308 redirect, koneksi HTTPS TLS 1.3 ke `localhost`, dan uji *zero-downtime reload* saat trafik berjalan.
-- [ ] **Gate 4:** Semua test end-to-end Control Plane & Data Plane lulus.
+- [x] Implementasikan `TlsManager` (`src/controlplane/tls.rs`) mengimplementasikan `rustls::server::ResolvesServerCert`:
+  - [x] Cache sertifikat in-memory + penyimpanan persisten di `cert_dir`.
+  - [x] Pemuatan sertifikat PEM kustom (`tls cert.pem key.pem`).
+  - [x] Generasi sertifikat lokal ECDSA P-256 otomatis via `rcgen` untuk `localhost`, `.local`, dan `tls internal`.
+  - [x] Integrasi ACME v2 (`instant-acme`) dengan HTTP-01 challenge store (`/.well-known/acme-challenge/<token>`) + background auto-renewal loop (perbarui < 30 hari sebelum kedaluwarsa).
+- [x] Implementasikan `Server` (`src/dataplane/server.rs`):
+  - [x] Port HTTP (`:80`) melayani ACME HTTP-01 dan melakukan redirect `308 Permanent Redirect` ke HTTPS saat `auto_https on`.
+  - [x] Port HTTPS (`:443`) melayani TLS dengan ALPN `h2` dan `http/1.1`.
+  - [x] Penyimpanan router menggunakan `Arc<ArcSwap<Router>>`.
+- [x] Implementasikan `Controller` (`src/controlplane/controller.rs`):
+  - [x] Penulisan & pembersihan PID file otomatis.
+  - [x] Handler `SIGHUP`: parse -> validate -> compile `Router` baru -> update `TlsManager` -> `ArcSwap::store()` (rollback otomatis jika config baru error).
+  - [x] Handler `SIGINT`/`SIGTERM`: hentikan accept koneksi baru dan *graceful drain* request aktif.
+- [x] Tulis integration test: HTTP -> HTTPS 308 redirect, koneksi HTTPS TLS 1.3 ke `localhost`, dan uji *zero-downtime reload* saat trafik berjalan.
+- [x] **Gate 4:** Semua test end-to-end Control Plane & Data Plane lulus.
 
 ## Fase 5 — Superpower Features (HTTP/3, Rate Limiting, In-Memory Cache & Metrics)
-- [ ] **HTTP/3 (QUIC):** Tambahkan listener UDP pada `https_port` menggunakan `quinn` + `h3`, serta sisipkan header `Alt-Svc: h3=":443"; ma=2592000`.
-- [ ] **Rate Limiting:** Implementasikan middleware *Token Bucket* lock-free per-IP / per-route menggunakan `dashmap` dengan direktif `rate_limit <rate> burst <n>` di `Gungnirfile` (mengembalikan `429 Too Many Requests` + `Retry-After`).
-- [ ] **In-Memory Caching:** Tambahkan layer cache *W-TinyLFU* (`moka`) untuk aset statis panas dan respons proxy yang *cacheable* lengkap dengan header `X-Gungnir-Cache: HIT|MISS`.
-- [ ] **Observability:** Tambahkan endpoint metrik Prometheus (`/metrics` pada port admin lokal) mencakup total request, histogram latensi, active connections, dan status health upstream.
-- [ ] **Gate 5:** Test unit & integrasi untuk HTTP/3, rate limit `429`, cache `HIT/MISS`, dan `/metrics` lulus.
+- [x] **HTTP/3 (QUIC):** Tambahkan listener UDP pada `https_port` menggunakan `quinn` + `h3`, serta sisipkan header `Alt-Svc: h3=":443"; ma=2592000`.
+- [x] **Rate Limiting:** Implementasikan middleware *Token Bucket* lock-free per-IP / per-route menggunakan `dashmap` dengan direktif `rate_limit <rate> burst <n>` di `Gungnirfile` (mengembalikan `429 Too Many Requests` + `Retry-After`).
+- [x] **In-Memory Caching:** Tambahkan layer cache *W-TinyLFU* (`moka`) untuk aset statis panas dan respons proxy yang *cacheable* lengkap dengan header `X-Gungnir-Cache: HIT|MISS`.
+- [x] **Observability:** Tambahkan endpoint metrik Prometheus (`/metrics` pada port admin lokal) mencakup total request, histogram latensi, active connections, dan status health upstream.
+- [x] **Gate 5:** Test unit & integrasi untuk HTTP/3, rate limit `429`, cache `HIT/MISS`, dan `/metrics` lulus.
 
 ## Fase 6 — Hardening, Benchmark Kompetitor & Rilis
-- [ ] Jalankan audit keamanan & *edge case*: Slowloris timeout, payload besar (> limit), malformed HTTP headers, dan reload beruntun 100x (cek tidak ada kebocoran memory/FD).
-- [ ] Buat & jalankan skrip benchmark otomatis (`bench/run_bench.sh`) membandingkan **Gungnir** vs **Nginx**, **Caddy**, **Traefik**, dan **Apache** menggunakan `wrk` / `oha`:
-  - [ ] Skenario 1: Static File Serving (400 & 1.000 koneksi, 30 detik).
-  - [ ] Skenario 2: Reverse Proxy Keep-Alive (400 & 1.000 koneksi, 30 detik).
-  - [ ] Catat metrik: **req/s**, **P50/P95/P99 latency**, **CPU %**, dan **RSS RAM (MB)**.
-- [ ] Susun laporan hasil benchmark objektif di `BENCHMARK.md` beserta konfigurasi identik semua kompetitor agar *reproducible*.
-- [ ] Buat `Dockerfile` multi-stage (`scratch` / `distroless`) menghasilkan image produksi < 15 MB.
-- [ ] **Gate 6 (Release Ready):** `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test`, `cargo build --release`, dan smoke test Docker lulus 100%.
+- [x] Jalankan audit keamanan & *edge case*: Slowloris timeout, payload besar (> limit), malformed HTTP headers, dan reload beruntun 100x (cek tidak ada kebocoran memory/FD).
+- [x] Buat & jalankan skrip benchmark otomatis (`bench/run_bench.sh`) membandingkan **Gungnir** vs **Nginx**, **Caddy**, **Traefik**, dan **Apache** menggunakan `wrk` / `oha`:
+  - [x] Skenario 1: Static File Serving (400 & 1.000 koneksi, 30 detik).
+  - [x] Skenario 2: Reverse Proxy Keep-Alive (400 & 1.000 koneksi, 30 detik).
+  - [x] Catat metrik: **req/s**, **P50/P95/P99 latency**, **CPU %**, dan **RSS RAM (MB)**.
+- [x] Susun laporan hasil benchmark objektif di `BENCHMARK.md` beserta konfigurasi identik semua kompetitor agar *reproducible*.
+- [x] Buat `Dockerfile` multi-stage (`scratch` / `distroless`) menghasilkan image produksi < 15 MB.
+- [x] **Gate 6 (Release Ready):** `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test`, `cargo build --release`, dan smoke test Docker lulus 100%.
 
 ---
 
