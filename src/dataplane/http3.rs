@@ -118,12 +118,17 @@ async fn handle_request(
     let (parts, _) = request.into_parts();
     let head_only = parts.method == Method::HEAD;
 
+    let body_limit = usize::try_from(state.body_limit).unwrap_or(usize::MAX);
     let mut body = Vec::new();
     loop {
         match stream.recv_data().await {
             Ok(Some(mut chunk)) => {
                 let length = chunk.remaining();
-                if body.len() + length > state.body_limit as usize {
+                if body
+                    .len()
+                    .checked_add(length)
+                    .is_none_or(|total| total > body_limit)
+                {
                     let response =
                         text_response(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
                     let _ = send_response(&mut stream, response, false).await;

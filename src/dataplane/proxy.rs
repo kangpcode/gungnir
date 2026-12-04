@@ -364,11 +364,8 @@ where
     B::Error: Into<crate::dataplane::BoxError>,
 {
     let limit = usize::try_from(limit).unwrap_or(usize::MAX);
-    let collected = tokio::time::timeout(
-        timeout,
-        http_body_util::Limited::new(body, limit).collect(),
-    )
-    .await;
+    let collected =
+        tokio::time::timeout(timeout, http_body_util::Limited::new(body, limit).collect()).await;
     let collected = match collected {
         Ok(collected) => collected,
         Err(_) => return Err(StatusCode::REQUEST_TIMEOUT),
@@ -574,8 +571,7 @@ mod tests {
 
     #[tokio::test]
     async fn slow_body_is_rejected_with_timeout() {
-        let outcome =
-            collect_limited_within(PendingBody, 1_000, Duration::from_millis(50)).await;
+        let outcome = collect_limited_within(PendingBody, 1_000, Duration::from_millis(50)).await;
         assert_eq!(outcome, Err(StatusCode::REQUEST_TIMEOUT));
     }
 

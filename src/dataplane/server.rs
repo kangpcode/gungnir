@@ -24,6 +24,10 @@ use crate::dataplane::app::{AppState, Scheme};
 use crate::dataplane::http3::Http3Server;
 use crate::dataplane::{body_full, text_response, ResponseBody};
 
+/// A TLS peer must complete the handshake within this window; stalled handshakes
+/// are dropped so they cannot exhaust file descriptors (Slowloris-style DoS).
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// A configured server instance.
 #[derive(Clone)]
 pub struct Server {
@@ -223,8 +227,13 @@ async fn accept_https(
                     let watcher = graceful.watcher();
                     tokio::spawn(async move {
                         state.metrics.connection_opened();
-                        match tls.accept(stream).await {
-                            Ok(tls_stream) => {
+                        let handshake = tokio::time::timeout(
+                            TLS_HANDSHAKE_TIMEOUT,
+                            tls.accept(stream),
+                        )
+                        .await;
+                        match handshake {
+                            Ok(Ok(tls_stream)) => {
                                 state.metrics.record_tls_handshake();
                                 serve_connection(
                                     tls_stream,
@@ -236,12 +245,15 @@ async fn accept_https(
                                 )
                                 .await;
                             }
-                        Err(err) => {
-                            tracing::debug!(error = %err, "TLS handshake failed");
+                            Ok(Err(err)) => {
+                                tracing::debug!(error = %err, "TLS handshake failed");
+                            }
+                            Err(_) => {
+                                tracing::debug!("TLS handshake timed out");
+                            }
                         }
-                    }
-                    state.metrics.connection_closed();
-                });
+                        state.metrics.connection_closed();
+                    });
             }
         }
     }

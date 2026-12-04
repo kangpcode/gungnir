@@ -70,7 +70,13 @@ impl Metrics {
     }
 
     pub fn connection_closed(&self) {
-        self.active_connections.fetch_sub(1, Ordering::Relaxed);
+        // Saturate at zero so a mismatched close can never wrap the gauge to a
+        // huge value.
+        let _ = self
+            .active_connections
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+                Some(value.saturating_sub(1))
+            });
     }
 
     pub fn record_tls_handshake(&self) {

@@ -32,6 +32,14 @@ struct Parser {
     pos: usize,
 }
 
+/// Fallback token returned past the end of the stream. The lexer always emits a
+/// real `Eof`, so this is only a defensive guard that keeps `peek` panic-free.
+static EOF_TOKEN: Token = Token {
+    kind: TokenKind::Eof,
+    line: 0,
+    col: 0,
+};
+
 impl Parser {
     fn new(src: &str) -> Result<Self, ConfigError> {
         Ok(Self {
@@ -41,9 +49,7 @@ impl Parser {
     }
 
     fn peek(&self) -> &Token {
-        self.tokens
-            .get(self.pos)
-            .unwrap_or_else(|| self.tokens.last().expect("lexer always emits EOF"))
+        self.tokens.get(self.pos).unwrap_or(&EOF_TOKEN)
     }
 
     fn bump(&mut self) -> Token {
