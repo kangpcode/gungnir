@@ -120,7 +120,7 @@ fn main() -> ExitCode {
                 std::env::consts::OS
             );
             println!(
-                "features: rustls, tls1.2, tls1.3, http2, http3, websocket, gzip, brotli, prometheus, acme-http01"
+                "features: rustls, tls1.2, tls1.3, http2, http3, websocket, gzip, brotli, byteranges, access-log, prometheus, acme-http01"
             );
             ExitCode::SUCCESS
         }
