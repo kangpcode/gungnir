@@ -2,7 +2,7 @@
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -44,15 +44,16 @@ pub struct AppState {
     pub router: Arc<ArcSwap<Router>>,
     pub tls: Arc<TlsManager>,
     pub metrics: Arc<Metrics>,
-    pub cache: Arc<Cache>,
     pub limiter: Arc<RateLimiter>,
     pub client: Arc<ProxyClient>,
-    pub body_limit: u64,
-    pub auto_https: bool,
+    /// Hot-reloadable global settings.
+    pub body_limit: Arc<AtomicU64>,
+    pub auto_https: Arc<AtomicBool>,
     pub https_port: u16,
-    pub trusted_proxies: Vec<IpNet>,
+    pub trusted_proxies: Arc<ArcSwap<Vec<IpNet>>>,
     /// Whether per-request access lines are emitted (off by default).
-    pub access_log: bool,
+    pub access_log: Arc<AtomicBool>,
+    pub cache: Arc<ArcSwap<Cache>>,
 }
 
 impl AppState {
@@ -69,14 +70,14 @@ impl AppState {
             router: Arc::new(ArcSwap::from_pointee(router)),
             tls,
             metrics: Arc::new(Metrics::new()),
-            cache: Arc::new(Cache::new(config.global.cache_size)),
+            cache: Arc::new(ArcSwap::from_pointee(Cache::new(config.global.cache_size))),
             limiter: Arc::new(RateLimiter::new()),
             client: Arc::new(ProxyClient::new()?),
-            body_limit: config.global.body_limit,
-            auto_https: config.global.auto_https,
+            body_limit: Arc::new(AtomicU64::new(config.global.body_limit)),
+            auto_https: Arc::new(AtomicBool::new(config.global.auto_https)),
             https_port: config.global.https_port,
-            trusted_proxies: config.global.trusted_proxies.clone(),
-            access_log: config.global.access_log,
+            trusted_proxies: Arc::new(ArcSwap::from_pointee(config.global.trusted_proxies.clone())),
+            access_log: Arc::new(AtomicBool::new(config.global.access_log)),
         }))
     }
 
@@ -96,13 +97,15 @@ impl AppState {
         let method = req.method().clone();
         // Only materialised when access logging is on: the log call is a no-op
         // otherwise, so a disabled log costs no allocation here.
-        let path = if self.access_log {
+        let access_log = self.access_log.load(Ordering::Relaxed);
+        let path = if access_log {
             req.uri().path().to_string()
         } else {
             String::new()
         };
         let request_id = request_id(req.headers());
-        let client = forwarded::client_ip(remote.ip(), req.headers(), &self.trusted_proxies);
+        let trusted = self.trusted_proxies.load_full();
+        let client = forwarded::client_ip(remote.ip(), req.headers(), &trusted);
 
         let response = self.dispatch(req, scheme, remote, client).await;
         let elapsed = started.elapsed();
@@ -110,7 +113,7 @@ impl AppState {
         self.metrics.record_latency_us(elapsed.as_micros() as u64);
         self.metrics.record_status(response.status().as_u16());
         log_access(
-            self.access_log,
+            access_log,
             &AccessLine {
                 request_id: &request_id,
                 method: &method,
@@ -149,7 +152,7 @@ impl AppState {
             return text_response(StatusCode::NOT_FOUND, "unknown virtual host");
         };
 
-        if scheme == Scheme::Http && self.auto_https && site.tls.enabled() {
+        if scheme == Scheme::Http && self.auto_https.load(Ordering::Relaxed) && site.tls.enabled() {
             return redirect_to_https(&host, req.uri(), self.https_port);
         }
 
@@ -185,25 +188,28 @@ impl AppState {
                     }
                     clone = Request::from_parts(parts, body);
                 }
-                static_files::serve(&site, static_route, &clone, &self.cache, &self.metrics).await
+                let cache = self.cache.load_full();
+                static_files::serve(&site, static_route, &clone, &cache, &self.metrics).await
             }
             crate::dataplane::router::CompiledAction::Proxy(proxy_route) => {
+                let cache = self.cache.load_full();
+                let trusted = self.trusted_proxies.load_full();
                 let context = ProxyContext {
                     client: &self.client,
                     site: &site,
                     route: proxy_route,
-                    cache: &self.cache,
+                    cache: &cache,
                     metrics: &self.metrics,
                     remote,
                     client_ip: client,
-                    trusted: &self.trusted_proxies,
+                    trusted: trusted.as_slice(),
                     scheme: scheme.as_str(),
                     strip: if route.strip_prefix {
                         Some(route.prefix.as_str())
                     } else {
                         None
                     },
-                    body_limit: self.body_limit,
+                    body_limit: self.body_limit.load(Ordering::Relaxed),
                 };
                 proxy::serve(context, req).await
             }

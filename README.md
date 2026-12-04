@@ -207,7 +207,8 @@ is generated.
 
 Access logging is **off by default**, so a busy production server does not spend
 log I/O on every request. Enable it in the global block of the `Gungnirfile` — no
-code change, and it applies on the next start (like the other global directives):
+code change. It applies on the next start and on a hot reload (`gungnir reload`),
+like the other reloadable global directives:
 
 ```nginx
 {

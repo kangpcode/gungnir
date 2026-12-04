@@ -1,6 +1,7 @@
 //! Process lifecycle: PID file, signals, hot reload and graceful shutdown.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,6 +12,7 @@ use tokio::sync::watch;
 use crate::config::{parse, validate, Config};
 use crate::controlplane::acme::{self, acme_hosts};
 use crate::dataplane::app::AppState;
+use crate::dataplane::cache::Cache;
 use crate::dataplane::router::Router;
 use crate::dataplane::server::{run_with_drain, Server};
 
@@ -115,8 +117,22 @@ pub async fn reload_from_disk(config_path: &Path, state: &Arc<AppState>, current
                         tracing::warn!(error = %err, "TLS reload failed; keeping existing configuration");
                         return;
                     }
+                    state
+                        .body_limit
+                        .store(config.global.body_limit, Ordering::Relaxed);
+                    state
+                        .auto_https
+                        .store(config.global.auto_https, Ordering::Relaxed);
+                    state
+                        .access_log
+                        .store(config.global.access_log, Ordering::Relaxed);
+                    state
+                        .trusted_proxies
+                        .store(Arc::new(config.global.trusted_proxies.clone()));
+                    state
+                        .cache
+                        .store(Arc::new(Cache::new(config.global.cache_size)));
                     state.router.store(Arc::new(router));
-                    state.cache.clear();
                     tracing::info!("configuration reloaded (zero downtime)");
                     if state.tls.acme().is_some() && !acme_hosts(&state.router.load()).is_empty() {
                         let tls = Arc::clone(&state.tls);

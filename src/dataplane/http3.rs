@@ -8,6 +8,7 @@
 //! not supported over HTTP/3.
 
 use std::net::SocketAddr;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -138,24 +139,25 @@ async fn handle_request(
     let (parts, _) = request.into_parts();
     let head_only = parts.method == Method::HEAD;
 
-    let body =
-        match tokio::time::timeout(BODY_READ_TIMEOUT, read_body(&mut stream, state.body_limit))
-            .await
-        {
-            Ok(BodyRead::Body(body)) => body,
-            Ok(BodyRead::TooLarge) => {
-                let response =
-                    text_response(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
-                let _ = send_response(&mut stream, response, false).await;
-                return;
-            }
-            Ok(BodyRead::Incomplete) => return,
-            Err(_) => {
-                let response = text_response(StatusCode::REQUEST_TIMEOUT, "request body timed out");
-                let _ = send_response(&mut stream, response, false).await;
-                return;
-            }
-        };
+    let body = match tokio::time::timeout(
+        BODY_READ_TIMEOUT,
+        read_body(&mut stream, state.body_limit.load(Ordering::Relaxed)),
+    )
+    .await
+    {
+        Ok(BodyRead::Body(body)) => body,
+        Ok(BodyRead::TooLarge) => {
+            let response = text_response(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
+            let _ = send_response(&mut stream, response, false).await;
+            return;
+        }
+        Ok(BodyRead::Incomplete) => return,
+        Err(_) => {
+            let response = text_response(StatusCode::REQUEST_TIMEOUT, "request body timed out");
+            let _ = send_response(&mut stream, response, false).await;
+            return;
+        }
+    };
 
     let request = Request::from_parts(parts, Full::new(body));
     let response = state.handle(request, Scheme::Https, remote).await;
