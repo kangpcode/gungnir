@@ -26,6 +26,7 @@ pub fn format(config: &Config) -> String {
         let _ = writeln!(out, "    admin_port {port}");
     }
     let _ = writeln!(out, "    body_limit {}", g.body_limit);
+    let _ = writeln!(out, "    access_log {}", on_off(g.access_log));
     out.push_str("}\n");
 
     for site in &config.sites {

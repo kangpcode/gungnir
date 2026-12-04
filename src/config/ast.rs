@@ -25,6 +25,8 @@ pub struct GlobalConfig {
     pub pid_file: Option<PathBuf>,
     pub admin_port: Option<u16>,
     pub body_limit: u64,
+    /// Emit one structured access-log line per request.
+    pub access_log: bool,
 }
 
 impl Default for GlobalConfig {
@@ -40,6 +42,7 @@ impl Default for GlobalConfig {
             pid_file: None,
             admin_port: Some(9180),
             body_limit: 10 * 1024 * 1024,
+            access_log: false,
         }
     }
 }

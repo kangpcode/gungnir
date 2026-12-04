@@ -280,6 +280,112 @@ async fn serves_files_spa_fallback_and_etag_304() {
 }
 
 #[tokio::test]
+async fn serves_byte_ranges_and_conditional_requests() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("www");
+    write_tree(&root);
+    let http = free_port();
+    let config = base_config(
+        http,
+        free_port(),
+        free_port(),
+        &dir.path().join("certs"),
+        1_000_000,
+        &static_site(&root, ""),
+    );
+    let server = start(&config).await;
+
+    let full = request(
+        server.http_port,
+        "GET",
+        "/hello.txt",
+        "localhost",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(full.status, StatusCode::OK);
+    assert_eq!(full.header("accept-ranges"), Some("bytes"));
+    assert_eq!(full.header("x-content-type-options"), Some("nosniff"));
+    let etag = full.header("etag").expect("etag").to_string();
+    let last_modified = full
+        .header("last-modified")
+        .expect("last-modified")
+        .to_string();
+
+    let head = request(
+        server.http_port,
+        "GET",
+        "/hello.txt",
+        "localhost",
+        &[("range", "bytes=0-4")],
+        None,
+    )
+    .await;
+    assert_eq!(head.status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(head.text(), "hello");
+    assert_eq!(head.header("content-range"), Some("bytes 0-4/12"));
+
+    let open = request(
+        server.http_port,
+        "GET",
+        "/hello.txt",
+        "localhost",
+        &[("range", "bytes=6-")],
+        None,
+    )
+    .await;
+    assert_eq!(open.status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(open.text(), "static");
+
+    let suffix = request(
+        server.http_port,
+        "GET",
+        "/hello.txt",
+        "localhost",
+        &[("range", "bytes=-3")],
+        None,
+    )
+    .await;
+    assert_eq!(suffix.status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(suffix.text(), "tic");
+
+    let unsatisfiable = request(
+        server.http_port,
+        "GET",
+        "/hello.txt",
+        "localhost",
+        &[("range", "bytes=100-200")],
+        None,
+    )
+    .await;
+    assert_eq!(unsatisfiable.status, StatusCode::RANGE_NOT_SATISFIABLE);
+    assert_eq!(unsatisfiable.header("content-range"), Some("bytes */12"));
+
+    let not_modified = request(
+        server.http_port,
+        "GET",
+        "/hello.txt",
+        "localhost",
+        &[("if-none-match", &etag)],
+        None,
+    )
+    .await;
+    assert_eq!(not_modified.status, StatusCode::NOT_MODIFIED);
+
+    let not_modified_since = request(
+        server.http_port,
+        "GET",
+        "/hello.txt",
+        "localhost",
+        &[("if-modified-since", &last_modified)],
+        None,
+    )
+    .await;
+    assert_eq!(not_modified_since.status, StatusCode::NOT_MODIFIED);
+}
+
+#[tokio::test]
 async fn rejects_directory_traversal() {
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path().join("www");

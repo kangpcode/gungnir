@@ -48,6 +48,7 @@ pub struct AppState {
     pub body_limit: u64,
     pub auto_https: bool,
     pub https_port: u16,
+    pub access_log: bool,
 }
 
 impl AppState {
@@ -70,6 +71,7 @@ impl AppState {
             body_limit: config.global.body_limit,
             auto_https: config.global.auto_https,
             https_port: config.global.https_port,
+            access_log: config.global.access_log,
         }))
     }
 
@@ -86,10 +88,25 @@ impl AppState {
     {
         self.metrics.record_request();
         let started = Instant::now();
+        let method = req.method().clone();
+        let path = req.uri().path().to_string();
+        let host = request_host(&req);
         let response = self.dispatch(req, scheme, remote).await;
         self.metrics
             .record_latency_us(started.elapsed().as_micros() as u64);
         self.metrics.record_status(response.status().as_u16());
+        if self.access_log {
+            tracing::info!(
+                target: "access",
+                remote = %remote,
+                host = %host,
+                method = %method,
+                path = %path,
+                status = response.status().as_u16(),
+                latency_us = started.elapsed().as_micros() as u64,
+                "request"
+            );
+        }
         response
     }
 

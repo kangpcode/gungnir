@@ -252,6 +252,9 @@ fn apply_global(global: &mut GlobalConfig, dir: &Directive) -> Result<(), Config
                 .parse()
                 .map_err(|_| pos(format!("invalid body_limit `{raw}`")))?;
         }
+        "access_log" => {
+            global.access_log = parse_on_off(dir)?;
+        }
         other => return Err(pos(format!("unknown global directive `{other}`"))),
     }
     if dir.body.is_some() {
