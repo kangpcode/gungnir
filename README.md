@@ -126,6 +126,10 @@ handle_path /legacy/* { reverse_proxy 10.0.0.3:9000 }   # strips /legacy
 `reverse_proxy` options: `lb_policy round_robin|least_conn`,
 `health_check <path> <interval>`, `header_up <Name> <value>` where the value may
 contain `{remote_host}`, `{remote_addr}`, `{host}` and `{scheme}`.
+Upstream addresses may use `http://`, `https://` or `unix:` (for example
+`reverse_proxy https://10.0.0.1:8443` or `reverse_proxy unix:/run/app.sock`);
+bare `host:port` keeps the default plain HTTP/1.1 behaviour.
+
 `X-Forwarded-For`, `X-Forwarded-Proto` and `X-Forwarded-Host` are rebuilt on
 every request. A client-supplied `X-Forwarded-For` is discarded unless the
 connection peer is listed in `trusted_proxies`; with no `trusted_proxies` the
@@ -263,8 +267,10 @@ and the 30-day renewal path.
   30 days remain. Issuance is exercised against a local mock CA in the test
   suite; it has not been run against Let's Encrypt staging or production from
   this environment (no public domain or port 80 here).
-- Reverse-proxy upstream connections use HTTP/1.1 keep-alive pools; downstream
-  clients may use HTTP/2. Upstream HTTP/2 (`h2c`) is not negotiated.
+- Reverse-proxy upstream connections use HTTP/1.1 keep-alive pools for plain
+  HTTP upstreams; `https://` upstreams are tunnelled over TLS and `unix:`
+  upstreams over a Unix domain socket (both without connection pooling).
+  Downstream clients may use HTTP/2. Upstream HTTP/2 (`h2c`) is not negotiated.
 - Competitor benchmarks and the container smoke test have not been run in this
   environment; see `BENCHMARK.md`.
 

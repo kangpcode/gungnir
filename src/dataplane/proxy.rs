@@ -14,7 +14,6 @@ use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 
 use crate::config::IpNet;
 use crate::dataplane::balancer::BackendGuard;
@@ -131,12 +130,12 @@ where
             return text_response(StatusCode::SERVICE_UNAVAILABLE, "no upstream available");
         };
         let backend = Arc::clone(guard.backend());
-        let uri = format!("http://{}{}", backend.address(), path_and_query);
+        let uri = backend.request_uri(&path_and_query);
         let request = match build_upstream_request(
             &parts,
             body.clone(),
             uri,
-            &backend.address(),
+            &backend.host_header(),
             &host_header,
             &ctx,
         ) {
@@ -147,8 +146,18 @@ where
             }
         };
 
-        let outcome =
-            tokio::time::timeout(UPSTREAM_TIMEOUT, ctx.client.inner.request(request)).await;
+        let outcome = tokio::time::timeout(UPSTREAM_TIMEOUT, async {
+            if backend.is_plain_http() {
+                ctx.client
+                    .inner
+                    .request(request)
+                    .await
+                    .map_err(|err| -> BoxError { Box::new(err) })
+            } else {
+                upstream_request_once(&backend, request).await
+            }
+        })
+        .await;
         match outcome {
             Ok(Ok(response)) => {
                 backend.report_success();
@@ -397,6 +406,22 @@ where
     Ok(collected.to_bytes())
 }
 
+/// Issues one request to a non-plain (TLS or Unix socket) upstream using a
+/// fresh HTTP/1.1 connection.
+async fn upstream_request_once(
+    backend: &crate::dataplane::balancer::Backend,
+    request: Request<Full<Bytes>>,
+) -> Result<Response<Incoming>, BoxError> {
+    let stream = backend.connect().await?;
+    stream.set_nodelay(true);
+    let io = TokioIo::new(stream);
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(io).await?;
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    sender.send_request(request).await.map_err(Into::into)
+}
+
 /// Methods that may safely be replayed on another upstream after a transport
 /// failure (RFC 9110 section 9.2.2).
 fn is_retryable(method: &Method) -> bool {
@@ -434,8 +459,7 @@ mod websocket {
         };
 
         let mut stream =
-            match tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(&address)).await
-            {
+            match tokio::time::timeout(Duration::from_secs(10), backend.connect()).await {
                 Ok(Ok(stream)) => stream,
                 _ => {
                     ctx.metrics.record_upstream_failure();
@@ -443,7 +467,7 @@ mod websocket {
                     return text_response(StatusCode::BAD_GATEWAY, "cannot reach upstream");
                 }
             };
-        let _ = stream.set_nodelay(true);
+        stream.set_nodelay(true);
 
         let path = match ctx.strip {
             Some(prefix) => crate::dataplane::router::strip_prefix(prefix, req.uri().path()),
@@ -508,7 +532,7 @@ mod websocket {
     }
 
     async fn read_head(
-        stream: &mut TcpStream,
+        stream: &mut crate::dataplane::balancer::UpstreamStream,
     ) -> Option<(u16, Vec<(HeaderName, HeaderValue)>, Vec<u8>)> {
         let mut buffer = Vec::with_capacity(1024);
         let mut chunk = [0u8; 1024];

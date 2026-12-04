@@ -137,9 +137,18 @@ fn validate_site(site: &SiteConfig) -> Result<(), ConfigError> {
                     return Err(err(format!("route `{}` has no upstream", route.prefix)));
                 }
                 for upstream in &proxy.upstreams {
+                    if let Some(rest) = upstream.strip_prefix("unix:") {
+                        let path = rest.strip_prefix("//").unwrap_or(rest);
+                        if path.trim().is_empty() {
+                            return Err(err(format!(
+                                "invalid upstream `{upstream}` (empty unix socket path)"
+                            )));
+                        }
+                        continue;
+                    }
                     let (host, port) = split_upstream(upstream).ok_or_else(|| {
                         err(format!(
-                            "invalid upstream `{upstream}` (expected host:port)"
+                            "invalid upstream `{upstream}` (expected host:port or unix:/path)"
                         ))
                     })?;
                     if host.is_empty() || port == 0 {

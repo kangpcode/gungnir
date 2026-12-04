@@ -1237,3 +1237,141 @@ async fn serves_byte_ranges_on_streamed_files() {
         Some(format!("bytes */{}", payload.len()).as_str())
     );
 }
+
+#[tokio::test]
+async fn proxies_https_upstreams() {
+    let upstream = spawn_https_upstream("secure").await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let http = free_port();
+    let config = base_config(
+        http,
+        free_port(),
+        free_port(),
+        &dir.path().join("certs"),
+        1_000_000,
+        &format!(
+            "localhost {{\n tls off\n handle /api/* {{\n  reverse_proxy https://127.0.0.1:{upstream}\n }}\n}}\n"
+        ),
+    );
+    let server = start(&config).await;
+
+    let reply = request(
+        server.http_port,
+        "GET",
+        "/api/hello",
+        "localhost",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.header("x-upstream"), Some("secure"));
+    assert_eq!(reply.text(), "secure:/api/hello");
+}
+
+async fn spawn_https_upstream(label: &'static str) -> u16 {
+    use rcgen::generate_simple_self_signed;
+    use rustls::pki_types::PrivatePkcs8KeyDer;
+    use tokio_rustls::TlsAcceptor;
+
+    let cert = generate_simple_self_signed(vec!["localhost".to_string()]).expect("cert");
+    let cert_der = cert.cert.der().clone();
+    let key_der = cert.key_pair.serialize_der();
+    let server_config = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der], PrivatePkcs8KeyDer::from(key_der).into())
+        .expect("server config");
+    let acceptor = TlsAcceptor::from(Arc::new(server_config));
+
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("upstream bind");
+    let port = listener.local_addr().expect("addr").port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(tls) = acceptor.accept(stream).await else {
+                    return;
+                };
+                let service = service_fn(move |req: Request<Incoming>| async move {
+                    let path = req.uri().path().to_string();
+                    let body = format!("{label}:{path}");
+                    let mut response = Response::new(Full::new(Bytes::from(body)));
+                    response
+                        .headers_mut()
+                        .insert("x-upstream", HeaderValue::from_static(label));
+                    Ok::<_, Infallible>(response)
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(tls), service)
+                    .await;
+            });
+        }
+    });
+    port
+}
+
+#[tokio::test]
+async fn proxies_unix_socket_upstreams() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let socket = dir.path().join("upstream.sock");
+    let _upstream = spawn_unix_upstream(&socket, "unixy").await;
+
+    let http = free_port();
+    let config = base_config(
+        http,
+        free_port(),
+        free_port(),
+        &dir.path().join("certs"),
+        1_000_000,
+        &format!(
+            "localhost {{\n tls off\n handle /api/* {{\n  reverse_proxy unix:{}\n }}\n}}\n",
+            socket.display()
+        ),
+    );
+    let server = start(&config).await;
+
+    let reply = request(
+        server.http_port,
+        "GET",
+        "/api/hello",
+        "localhost",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.header("x-upstream"), Some("unixy"));
+    assert_eq!(reply.text(), "unixy:/api/hello");
+}
+
+async fn spawn_unix_upstream(socket: &std::path::Path, label: &'static str) -> () {
+    use tokio::net::UnixListener;
+    let _ = std::fs::remove_file(socket);
+    let listener = UnixListener::bind(socket).expect("unix bind");
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let service = service_fn(move |req: Request<Incoming>| async move {
+                    let path = req.uri().path().to_string();
+                    let body = format!("{label}:{path}");
+                    let mut response = Response::new(Full::new(Bytes::from(body)));
+                    response
+                        .headers_mut()
+                        .insert("x-upstream", HeaderValue::from_static(label));
+                    Ok::<_, Infallible>(response)
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+}
