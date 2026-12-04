@@ -1,6 +1,6 @@
 //! In-memory W-TinyLFU response cache backed by `moka`.
 
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, StatusCode};
@@ -15,11 +15,20 @@ pub struct CachedResponse {
     pub etag: Option<HeaderValue>,
     pub content_encoding: Option<HeaderValue>,
     pub vary: Option<HeaderValue>,
+    /// `Last-Modified` as seconds since the Unix epoch (0 when unknown).
+    pub last_modified_secs: u64,
     expires_at: Instant,
 }
 
 impl CachedResponse {
     pub fn new(status: StatusCode, body: Bytes, headers: &HeaderMap, ttl: Duration) -> Self {
+        let last_modified_secs = headers
+            .get(http::header::LAST_MODIFIED)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| httpdate::parse_http_date(value).ok())
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0);
         Self {
             status,
             body,
@@ -28,6 +37,7 @@ impl CachedResponse {
             etag: headers.get(http::header::ETAG).cloned(),
             content_encoding: headers.get(http::header::CONTENT_ENCODING).cloned(),
             vary: headers.get(http::header::VARY).cloned(),
+            last_modified_secs,
             expires_at: Instant::now() + ttl,
         }
     }
@@ -35,6 +45,22 @@ impl CachedResponse {
     fn is_fresh(&self) -> bool {
         Instant::now() < self.expires_at
     }
+}
+
+/// Formats seconds since the Unix epoch as an HTTP `Last-Modified` value.
+pub fn http_date_from_secs(secs: u64) -> Option<HeaderValue> {
+    let time = UNIX_EPOCH.checked_add(Duration::from_secs(secs))?;
+    HeaderValue::from_str(&httpdate::fmt_http_date(time)).ok()
+}
+
+/// Parses an HTTP date header value into seconds since the Unix epoch.
+pub fn secs_from_http_date(value: &str) -> Option<u64> {
+    let time = httpdate::parse_http_date(value).ok()?;
+    Some(
+        time.duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+    )
 }
 
 /// Bounded response cache with byte-size-based eviction.
