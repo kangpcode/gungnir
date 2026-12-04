@@ -1,5 +1,6 @@
 //! Typed configuration AST for `Gungnirfile`.
 
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -25,6 +26,13 @@ pub struct GlobalConfig {
     pub pid_file: Option<PathBuf>,
     pub admin_port: Option<u16>,
     pub body_limit: u64,
+    /// Response cache capacity in bytes.
+    pub cache_size: u64,
+    /// Peers allowed to set `X-Forwarded-For`. Empty means "trust nobody".
+    pub trusted_proxies: Vec<IpNet>,
+    /// Emit one access-log line per request. Off by default so a busy server
+    /// does not flood its log output.
+    pub access_log: bool,
 }
 
 impl Default for GlobalConfig {
@@ -40,7 +48,89 @@ impl Default for GlobalConfig {
             pid_file: None,
             admin_port: Some(9180),
             body_limit: 10 * 1024 * 1024,
+            cache_size: 64 * 1024 * 1024,
+            trusted_proxies: Vec::new(),
+            access_log: false,
         }
+    }
+}
+
+/// An IPv4/IPv6 address block (`10.0.0.0/8`, `::1`, `[2001:db8::]/32`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IpNet {
+    addr: IpAddr,
+    prefix: u8,
+}
+
+impl IpNet {
+    pub fn parse(raw: &str) -> Option<Self> {
+        let raw = raw.trim();
+        let raw = raw
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+            .unwrap_or(raw);
+        let (addr, prefix) = match raw.split_once('/') {
+            Some((addr, prefix)) => (addr, Some(prefix)),
+            None => (raw, None),
+        };
+        let addr: IpAddr = addr.trim().parse().ok()?;
+        let bits = if addr.is_ipv4() { 32 } else { 128 };
+        let prefix = match prefix {
+            Some(prefix) => prefix.trim().parse::<u8>().ok()?,
+            None => bits,
+        };
+        (prefix <= bits).then_some(Self { addr, prefix })
+    }
+
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        match (canonical(self.addr), canonical(ip)) {
+            (IpAddr::V4(net), IpAddr::V4(ip)) => {
+                mask32(u32::from(net), self.prefix) == mask32(u32::from(ip), self.prefix)
+            }
+            (IpAddr::V6(net), IpAddr::V6(ip)) => {
+                mask128(u128::from(net), self.prefix) == mask128(u128::from(ip), self.prefix)
+            }
+            _ => false,
+        }
+    }
+}
+
+impl std::fmt::Display for IpNet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let bits = if self.addr.is_ipv4() { 32 } else { 128 };
+        if self.prefix == bits {
+            write!(f, "{}", self.addr)
+        } else {
+            write!(f, "{}/{}", self.addr, self.prefix)
+        }
+    }
+}
+
+/// Folds IPv4-mapped IPv6 addresses (`::ffff:10.0.0.1`) into plain IPv4 so a
+/// trusted `10.0.0.0/8` matches dual-stack peers.
+fn canonical(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+        other => other,
+    }
+}
+
+fn mask32(value: u32, prefix: u8) -> u32 {
+    if prefix == 0 {
+        0
+    } else {
+        value & (u32::MAX << (32 - prefix))
+    }
+}
+
+fn mask128(value: u128, prefix: u8) -> u128 {
+    if prefix == 0 {
+        0
+    } else {
+        value & (u128::MAX << (128 - prefix))
     }
 }
 

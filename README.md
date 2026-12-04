@@ -83,6 +83,9 @@ Exit codes: `0` success, `1` invalid configuration or runtime failure.
 | `pid_file <path>` | – | PID file written on start, removed on exit |
 | `admin_port <n>` | `9180` | Loopback-only Prometheus endpoint (`127.0.0.1`) |
 | `body_limit <bytes>` | `10485760` | Maximum proxied request body (`413` above it) |
+| `cache_size <bytes>` | `67108864` | In-memory response cache capacity |
+| `access_log on\|off` | `off` | One access line per request under the `gungnir::access` target |
+| `trusted_proxies <ip\|cidr> ...` | – | Peers whose `X-Forwarded-For` is believed (repeatable, `10.0.0.0/8`, `::1`) |
 
 ### Site block
 
@@ -123,11 +126,20 @@ handle_path /legacy/* { reverse_proxy 10.0.0.3:9000 }   # strips /legacy
 `reverse_proxy` options: `lb_policy round_robin|least_conn`,
 `health_check <path> <interval>`, `header_up <Name> <value>` where the value may
 contain `{remote_host}`, `{remote_addr}`, `{host}` and `{scheme}`.
-`X-Forwarded-For`, `X-Forwarded-Proto` and `X-Forwarded-Host` are always sent.
+`X-Forwarded-For`, `X-Forwarded-Proto` and `X-Forwarded-Host` are rebuilt on
+every request. A client-supplied `X-Forwarded-For` is discarded unless the
+connection peer is listed in `trusted_proxies`; with no `trusted_proxies` the
+upstream always sees the peer address, and the same address is used for rate
+limiting, `{remote_host}` and the access log.
 Intervals use `ms` or `s` (for example `10s`). Without `health_check` no active
 probe runs; an upstream is marked down after three consecutive connection
 failures and recovers on the next successful request. With `health_check`, a
 background probe of `<path>` runs every `<interval>`.
+
+Requests are retried on another upstream only when the method is idempotent
+(`GET`, `HEAD`, `PUT`, `DELETE`, `OPTIONS`, `TRACE`) and the failure happened
+before a response arrived; `POST` and `PATCH` get exactly one attempt so a
+retry can never duplicate a write.
 
 ## Architecture
 
@@ -154,9 +166,22 @@ src/dataplane/     AppState pipeline, Router (ArcSwap), static_files, proxy, bal
 
 - Path canonicalisation plus a canonical-root prefix guard blocks `..`,
   percent-encoded traversal, NUL bytes and symlink escapes.
-- Header read timeout (15 s) per connection; HTTP/2 keep-alive pings; upstream
-  timeout (60 s); request body limit (`413`); rate limiting (`429` +
-  `Retry-After`).
+- Header read timeout (15 s) per connection; HTTP/2 keep-alive pings and a
+  64 KiB header-list cap; upstream connect timeout (5 s) and total upstream
+  timeout (60 s); request body read timeout (30 s, `408`); request body limit
+  (`413`); rate limiting (`429` + `Retry-After`).
+- Static files larger than 8 MiB are streamed from disk in 64 KiB chunks with a
+  `Content-Length`, so a large download never lands in memory, in the compressor
+  or in the response cache.
+- Static files advertise `Accept-Ranges: bytes` and answer single-range requests
+  with `206 Partial Content` (`Content-Range`, exact `Content-Length`), on both
+  the buffered and the streamed path. `If-Range` is honoured against the ETag
+  (weak comparison, as the ETag itself is weak); a stale validator, a malformed
+  range, a multi-range request or an unknown range unit falls back to the full
+  `200`, and a range outside the file gets `416` with `Content-Range: bytes */<len>`.
+  Partial responses are never compressed and never cached.
+- Shutdown drains in-flight requests but gives up after 15 s, so a long-lived
+  WebSocket cannot block a restart.
 - TLS 1.2 minimum, TLS 1.3 preferred, rustls with the `ring` provider only
   (no OpenSSL). Certificate private keys stay under `cert_dir`.
 - ACME tokens are validated against `[A-Za-z0-9_-]+` before touching disk.
@@ -172,6 +197,36 @@ src/dataplane/     AppState pipeline, Router (ArcSwap), static_files, proxy, bal
 `gungnir_request_duration_seconds` (histogram) and
 `gungnir_upstream_healthy{upstream}` / `gungnir_upstream_active_connections`.
 
+Every response carries `Server: gungnir` and `X-Request-Id`. A client-supplied
+`X-Request-Id` (up to 64 printable ASCII characters) is preserved, otherwise one
+is generated.
+
+Access logging is **off by default**, so a busy production server does not spend
+log I/O on every request. Enable it in the global block of the `Gungnirfile` — no
+code change, and it applies on the next start (like the other global directives):
+
+```nginx
+{
+    access_log on
+}
+```
+
+With it enabled, each request emits one structured line under the
+`gungnir::access` target with method, path, scheme, status, latency in
+microseconds and the resolved client address:
+
+```text
+INFO request request_id=18f2c3d4e5a6b7c800000001 method=GET path=/api/users scheme=https status=200 latency_us=812 client=198.51.100.7
+```
+
+The human-readable formatter omits the target; `--json` records include
+`"target":"gungnir::access"`.
+
+Access lines are emitted at `info`, so `RUST_LOG` still wins at runtime without
+touching the configuration: `RUST_LOG=info,gungnir::access=off` silences them even
+with `access_log on`, and `RUST_LOG=warn,gungnir::access=info` keeps access lines
+plus warnings only. `--json` ships them as structured records.
+
 ## Verification
 
 ```bash
@@ -182,9 +237,12 @@ cargo build --release
 ```
 
 The suite covers parser/validator/formatter round-trips, traversal rejection,
-ETag/304, gzip + brotli, SPA fallback, round robin, least connections, failover,
+ETag/304, byte ranges (`206`, `If-Range`, `416`, streamed ranges), gzip + brotli,
+SPA fallback, round robin, least connections, failover,
 WebSocket tunnelling, `429`, cache `HIT`/`MISS`, body limits, metrics, HTTP→HTTPS
-`308`, TLS 1.3 serving, ACME challenge serving and hot reload. HTTP/3 is tested
+`308`, TLS 1.3 serving, ACME challenge serving and hot reload. Hardening is
+covered too: `X-Forwarded-For` spoofing with and without `trusted_proxies`,
+request-id stamping, idempotent-only retry classification and CIDR parsing. HTTP/3 is tested
 with a real QUIC/h3 client on the same port as HTTPS, including the `Alt-Svc`
 advertisement on HTTP/1.1; `http3 off` is covered as well. ACME issuance is
 tested end-to-end against a local mock RFC 8555 CA: account creation, order,

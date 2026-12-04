@@ -859,3 +859,381 @@ async fn acme_challenge_is_served_over_http() {
     assert_eq!(reply.status, StatusCode::OK);
     assert_eq!(reply.text(), "token123.key-authorization");
 }
+
+/// Minimal HTTP upstream that echoes the value of a single request header.
+async fn spawn_header_echo_upstream(name: &'static str) -> u16 {
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("upstream bind");
+    let port = listener.local_addr().expect("addr").port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let service = service_fn(move |req: Request<Incoming>| async move {
+                    let value = req
+                        .headers()
+                        .get(name)
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or("<none>")
+                        .to_string();
+                    Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(value))))
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+    port
+}
+
+fn proxy_config(http: u16, certs: &Path, upstream: u16, global_extra: &str) -> String {
+    format!(
+        "{{\n http_port {http}\n https_port {}\n admin_port {}\n auto_https off\n cert_dir {}\n{global_extra}}}\nlocalhost {{\n tls off\n handle /api/* {{\n  reverse_proxy 127.0.0.1:{upstream}\n }}\n}}\n",
+        free_port(),
+        free_port(),
+        certs.display()
+    )
+}
+
+#[tokio::test]
+async fn ignores_forwarded_for_from_untrusted_peers() {
+    let upstream = spawn_header_echo_upstream("x-forwarded-for").await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let http = free_port();
+    let server = start(&proxy_config(http, &dir.path().join("certs"), upstream, "")).await;
+
+    let reply = request(
+        server.http_port,
+        "GET",
+        "/api/echo",
+        "localhost",
+        &[("x-forwarded-for", "1.2.3.4")],
+        None,
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(
+        reply.text(),
+        "127.0.0.1",
+        "a client must not be able to choose its own address"
+    );
+}
+
+#[tokio::test]
+async fn appends_forwarded_for_from_trusted_proxies() {
+    let upstream = spawn_header_echo_upstream("x-forwarded-for").await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let http = free_port();
+    let config = proxy_config(
+        http,
+        &dir.path().join("certs"),
+        upstream,
+        " trusted_proxies 127.0.0.0/8\n",
+    );
+    let server = start(&config).await;
+
+    let reply = request(
+        server.http_port,
+        "GET",
+        "/api/echo",
+        "localhost",
+        &[("x-forwarded-for", "1.2.3.4")],
+        None,
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.text(), "1.2.3.4, 127.0.0.1");
+}
+
+#[tokio::test]
+async fn stamps_request_id_and_server_header() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("www");
+    std::fs::create_dir_all(&root).expect("www");
+    std::fs::write(root.join("hello.txt"), "hello-static").expect("hello");
+    let http = free_port();
+    let config = base_config(
+        http,
+        free_port(),
+        free_port(),
+        &dir.path().join("certs"),
+        1_000_000,
+        &static_site(&root, ""),
+    );
+    let server = start(&config).await;
+
+    let reply = request(
+        server.http_port,
+        "GET",
+        "/hello.txt",
+        "localhost",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.header("server"), Some("gungnir"));
+    let generated = reply.header("x-request-id").expect("request id");
+    assert!(!generated.is_empty() && generated.len() <= 64);
+
+    let reply = request(
+        server.http_port,
+        "GET",
+        "/hello.txt",
+        "localhost",
+        &[("x-request-id", "trace-42")],
+        None,
+    )
+    .await;
+    assert_eq!(reply.header("x-request-id"), Some("trace-42"));
+}
+
+#[tokio::test]
+async fn streams_large_files_with_content_length() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("www");
+    std::fs::create_dir_all(&root).expect("www");
+    let payload = vec![b'a'; 9 * 1024 * 1024];
+    std::fs::write(root.join("big.bin"), &payload).expect("big file");
+
+    let http = free_port();
+    let config = base_config(
+        http,
+        free_port(),
+        free_port(),
+        &dir.path().join("certs"),
+        1_000_000,
+        &static_site(&root, ""),
+    );
+    let server = start(&config).await;
+
+    let reply = request(server.http_port, "GET", "/big.bin", "localhost", &[], None).await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.header("content-length"), Some("9437184"));
+    assert_eq!(reply.body.len(), payload.len());
+    assert!(reply.body.iter().all(|byte| *byte == b'a'));
+
+    // HEAD reports the size without streaming the file.
+    let head = request(server.http_port, "HEAD", "/big.bin", "localhost", &[], None).await;
+    assert_eq!(head.status, StatusCode::OK);
+    assert_eq!(head.header("content-length"), Some("9437184"));
+    assert!(head.body.is_empty());
+}
+
+#[tokio::test]
+async fn serves_byte_ranges_with_if_range_and_416() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("www");
+    std::fs::create_dir_all(&root).expect("www");
+    std::fs::write(root.join("hello.txt"), "0123456789").expect("hello");
+
+    let http = free_port();
+    let config = base_config(
+        http,
+        free_port(),
+        free_port(),
+        &dir.path().join("certs"),
+        1_000_000,
+        &static_site(&root, ""),
+    );
+    let server = start(&config).await;
+
+    let full = request(
+        server.http_port,
+        "GET",
+        "/hello.txt",
+        "localhost",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(full.status, StatusCode::OK);
+    assert_eq!(full.header("accept-ranges"), Some("bytes"));
+    let etag = full.header("etag").expect("etag").to_string();
+
+    // Prefix range.
+    let prefix = request(
+        server.http_port,
+        "GET",
+        "/hello.txt",
+        "localhost",
+        &[("range", "bytes=0-4")],
+        None,
+    )
+    .await;
+    assert_eq!(prefix.status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(prefix.body.as_ref(), b"01234");
+    assert_eq!(prefix.header("content-length"), Some("5"));
+    assert_eq!(prefix.header("content-range"), Some("bytes 0-4/10"));
+
+    // Open-ended range.
+    let tail = request(
+        server.http_port,
+        "GET",
+        "/hello.txt",
+        "localhost",
+        &[("range", "bytes=5-")],
+        None,
+    )
+    .await;
+    assert_eq!(tail.status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(tail.body.as_ref(), b"56789");
+    assert_eq!(tail.header("content-range"), Some("bytes 5-9/10"));
+
+    // Suffix range, clamped to the end of the representation.
+    let suffix = request(
+        server.http_port,
+        "GET",
+        "/hello.txt",
+        "localhost",
+        &[("range", "bytes=-3")],
+        None,
+    )
+    .await;
+    assert_eq!(suffix.status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(suffix.body.as_ref(), b"789");
+    assert_eq!(suffix.header("content-range"), Some("bytes 7-9/10"));
+
+    // HEAD still advertises the exact partial length.
+    let head = request(
+        server.http_port,
+        "HEAD",
+        "/hello.txt",
+        "localhost",
+        &[("range", "bytes=2-5")],
+        None,
+    )
+    .await;
+    assert_eq!(head.status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(head.header("content-length"), Some("4"));
+    assert_eq!(head.header("content-range"), Some("bytes 2-5/10"));
+    assert!(head.body.is_empty());
+
+    // Range past the end is a 416 with the unsatisfied-range form.
+    let unsatisfiable = request(
+        server.http_port,
+        "GET",
+        "/hello.txt",
+        "localhost",
+        &[("range", "bytes=20-")],
+        None,
+    )
+    .await;
+    assert_eq!(unsatisfiable.status, StatusCode::RANGE_NOT_SATISFIABLE);
+    assert_eq!(unsatisfiable.header("content-range"), Some("bytes */10"));
+
+    // Malformed or multi-range requests fall back to the full file.
+    for raw in ["bytes=abc", "bytes=0-1,4-5", "items=0-1"] {
+        let reply = request(
+            server.http_port,
+            "GET",
+            "/hello.txt",
+            "localhost",
+            &[("range", raw)],
+            None,
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::OK, "range {raw}");
+        assert_eq!(reply.text(), "0123456789", "range {raw}");
+    }
+
+    // A matching If-Range validator keeps the range...
+    let matching = request(
+        server.http_port,
+        "GET",
+        "/hello.txt",
+        "localhost",
+        &[("range", "bytes=0-2"), ("if-range", &etag)],
+        None,
+    )
+    .await;
+    assert_eq!(matching.status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(matching.body.as_ref(), b"012");
+
+    // ...while a stale one reverts to the complete representation.
+    let stale = request(
+        server.http_port,
+        "GET",
+        "/hello.txt",
+        "localhost",
+        &[("range", "bytes=0-2"), ("if-range", "W/\"1-1\"")],
+        None,
+    )
+    .await;
+    assert_eq!(stale.status, StatusCode::OK);
+    assert_eq!(stale.text(), "0123456789");
+}
+
+#[tokio::test]
+async fn serves_byte_ranges_on_streamed_files() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("www");
+    std::fs::create_dir_all(&root).expect("www");
+    let payload: Vec<u8> = (0..9 * 1024 * 1024)
+        .map(|index| (index % 251) as u8)
+        .collect();
+    std::fs::write(root.join("big.bin"), &payload).expect("big file");
+
+    let http = free_port();
+    let config = base_config(
+        http,
+        free_port(),
+        free_port(),
+        &dir.path().join("certs"),
+        1_000_000,
+        &static_site(&root, ""),
+    );
+    let server = start(&config).await;
+
+    let start_at = 8 * 1024 * 1024 + 512;
+    let end_at = start_at + 4096 - 1;
+    let header = format!("bytes={start_at}-{end_at}");
+    let reply = request(
+        server.http_port,
+        "GET",
+        "/big.bin",
+        "localhost",
+        &[("range", &header)],
+        None,
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        reply.header("content-range"),
+        Some(format!("bytes {start_at}-{end_at}/{}", payload.len()).as_str())
+    );
+    assert_eq!(reply.header("content-length"), Some("4096"));
+    assert_eq!(reply.body.as_ref(), &payload[start_at..=end_at]);
+
+    // A suffix range on the streamed path lands on the last bytes only.
+    let suffix = request(
+        server.http_port,
+        "GET",
+        "/big.bin",
+        "localhost",
+        &[("range", "bytes=-1024")],
+        None,
+    )
+    .await;
+    assert_eq!(suffix.status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(suffix.body.as_ref(), &payload[payload.len() - 1024..]);
+
+    let unsatisfiable = request(
+        server.http_port,
+        "GET",
+        "/big.bin",
+        "localhost",
+        &[("range", "bytes=999999999-")],
+        None,
+    )
+    .await;
+    assert_eq!(unsatisfiable.status, StatusCode::RANGE_NOT_SATISFIABLE);
+    assert_eq!(
+        unsatisfiable.header("content-range"),
+        Some(format!("bytes */{}", payload.len()).as_str())
+    );
+}

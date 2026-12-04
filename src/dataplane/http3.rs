@@ -20,6 +20,25 @@ use tokio::sync::watch;
 use crate::dataplane::app::{AppState, Scheme};
 use crate::dataplane::{text_response, ResponseBody};
 
+/// Deadline for an HTTP/3 request body; a stalled stream must not hold the
+/// connection's memory forever.
+const BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// QUIC transport limits: generous enough for a busy edge, bounded so one
+/// connection cannot exhaust memory or block the event loop.
+fn transport_config() -> Result<quinn::TransportConfig> {
+    let mut transport = quinn::TransportConfig::default();
+    transport.max_idle_timeout(Some(
+        quinn::IdleTimeout::try_from(Duration::from_secs(30)).context("idle timeout")?,
+    ));
+    transport.keep_alive_interval(Some(Duration::from_secs(15)));
+    transport.max_concurrent_bidi_streams(quinn::VarInt::from_u32(256));
+    transport.max_concurrent_uni_streams(quinn::VarInt::from_u32(64));
+    transport.stream_receive_window(quinn::VarInt::from_u32(1024 * 1024));
+    transport.receive_window(quinn::VarInt::from_u32(8 * 1024 * 1024));
+    Ok(transport)
+}
+
 /// One HTTP/3 request/response stream pair as produced by `h3-quinn`.
 type Stream = h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
 
@@ -35,7 +54,8 @@ impl Http3Server {
         let tls = state.tls.quic_server_config()?;
         let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls)
             .context("building the QUIC TLS configuration")?;
-        let server_config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+        let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+        server_config.transport_config(Arc::new(transport_config()?));
         let endpoint =
             quinn::Endpoint::server(server_config, SocketAddr::from(([0, 0, 0, 0], port)))
                 .with_context(|| format!("binding the QUIC port {port}"))?;
@@ -118,31 +138,55 @@ async fn handle_request(
     let (parts, _) = request.into_parts();
     let head_only = parts.method == Method::HEAD;
 
+    let body =
+        match tokio::time::timeout(BODY_READ_TIMEOUT, read_body(&mut stream, state.body_limit))
+            .await
+        {
+            Ok(BodyRead::Body(body)) => body,
+            Ok(BodyRead::TooLarge) => {
+                let response =
+                    text_response(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
+                let _ = send_response(&mut stream, response, false).await;
+                return;
+            }
+            Ok(BodyRead::Incomplete) => return,
+            Err(_) => {
+                let response = text_response(StatusCode::REQUEST_TIMEOUT, "request body timed out");
+                let _ = send_response(&mut stream, response, false).await;
+                return;
+            }
+        };
+
+    let request = Request::from_parts(parts, Full::new(body));
+    let response = state.handle(request, Scheme::Https, remote).await;
+    if let Err(err) = send_response(&mut stream, response, head_only).await {
+        tracing::debug!(error = %err, "HTTP/3 response failed");
+    }
+}
+
+enum BodyRead {
+    Body(Bytes),
+    TooLarge,
+    Incomplete,
+}
+
+async fn read_body(stream: &mut Stream, limit: u64) -> BodyRead {
     let mut body = Vec::new();
     loop {
         match stream.recv_data().await {
             Ok(Some(mut chunk)) => {
                 let length = chunk.remaining();
-                if body.len() + length > state.body_limit as usize {
-                    let response =
-                        text_response(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
-                    let _ = send_response(&mut stream, response, false).await;
-                    return;
+                if body.len() + length > limit as usize {
+                    return BodyRead::TooLarge;
                 }
                 body.extend_from_slice(&chunk.copy_to_bytes(length));
             }
-            Ok(None) => break,
+            Ok(None) => return BodyRead::Body(Bytes::from(body)),
             Err(err) => {
                 tracing::debug!(error = %err, "HTTP/3 request body failed");
-                return;
+                return BodyRead::Incomplete;
             }
         }
-    }
-
-    let request = Request::from_parts(parts, Full::new(Bytes::from(body)));
-    let response = state.handle(request, Scheme::Https, remote).await;
-    if let Err(err) = send_response(&mut stream, response, head_only).await {
-        tracing::debug!(error = %err, "HTTP/3 response failed");
     }
 }
 

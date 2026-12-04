@@ -3,6 +3,7 @@
 pub mod app;
 pub mod balancer;
 pub mod cache;
+pub mod forwarded;
 pub mod http3;
 pub mod metrics;
 pub mod proxy;

@@ -1,7 +1,7 @@
 //! High-performance reverse proxy: connection pooling, header rewriting,
 //! retries/failover and bidirectional WebSocket tunnelling.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,13 +16,17 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
+use crate::config::IpNet;
 use crate::dataplane::balancer::BackendGuard;
 use crate::dataplane::cache::{Cache, CachedResponse};
+use crate::dataplane::forwarded;
 use crate::dataplane::metrics::Metrics;
 use crate::dataplane::router::{CompiledSite, ProxyRoute};
 use crate::dataplane::{body_empty, body_full, text_response, BoxError, ResponseBody};
 
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(60);
+const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CACHED_PROXY_BODY: usize = 8 * 1024 * 1024;
 const RESPONSE_HEAD_LIMIT: usize = 16 * 1024;
 
@@ -36,6 +40,7 @@ impl ProxyClient {
     pub fn new() -> anyhow::Result<Self> {
         let mut connector = HttpConnector::new();
         connector.set_nodelay(true);
+        connector.set_connect_timeout(Some(UPSTREAM_CONNECT_TIMEOUT));
         connector.set_keepalive(Some(Duration::from_secs(60)));
         connector.enforce_http(true);
         let inner = Client::builder(TokioExecutor::new())
@@ -54,6 +59,9 @@ pub struct ProxyContext<'a> {
     pub cache: &'a Cache,
     pub metrics: &'a Metrics,
     pub remote: SocketAddr,
+    /// Client address after honouring `X-Forwarded-For` from trusted peers.
+    pub client_ip: IpAddr,
+    pub trusted: &'a [IpNet],
     pub scheme: &'a str,
     pub strip: Option<&'a str>,
     pub body_limit: u64,
@@ -108,7 +116,14 @@ where
         .unwrap_or(&ctx.site.name)
         .to_string();
 
-    let attempts = ctx.route.balancer.backends().len().max(1);
+    // Retrying a request that already reached an upstream may repeat its side
+    // effects, so only idempotent methods fail over. Everything else gets one
+    // attempt on the upstream the balancer picked.
+    let attempts = if is_retryable(&parts.method) {
+        ctx.route.balancer.backends().len().max(1)
+    } else {
+        1
+    };
     let mut last_status = StatusCode::BAD_GATEWAY;
 
     for _ in 0..attempts {
@@ -171,23 +186,22 @@ fn build_upstream_request(
 ) -> Result<Request<Full<Bytes>>, http::Error> {
     let mut builder = Request::builder().method(parts.method.clone()).uri(uri);
 
-    let mut remote_ip = ctx.remote.ip().to_string();
-    if let Some(forwarded) = parts
-        .headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-    {
-        remote_ip = format!("{forwarded}, {remote_ip}");
-    }
+    let forwarded_for = forwarded::forwarded_for(&parts.headers, ctx.remote.ip(), ctx.trusted);
 
     for (name, value) in parts.headers.iter() {
-        if is_hop_by_hop(name) || name == header::HOST || name == header::CONTENT_LENGTH {
+        if is_hop_by_hop(name)
+            || name == header::HOST
+            || name == header::CONTENT_LENGTH
+            || is_forwarding_header(name)
+        {
             continue;
         }
         builder = builder.header(name.clone(), value.clone());
     }
     builder = builder.header(header::HOST, backend);
-    builder = builder.header(HeaderName::from_static("x-forwarded-for"), remote_ip);
+    if let Ok(value) = HeaderValue::from_str(&forwarded_for) {
+        builder = builder.header(HeaderName::from_static("x-forwarded-for"), value);
+    }
     if let Ok(value) = HeaderValue::from_str(ctx.scheme) {
         builder = builder.header("x-forwarded-proto", value);
     }
@@ -197,8 +211,13 @@ fn build_upstream_request(
 
     for (name, value) in &ctx.route.header_up {
         let substituted = value
-            .replace("{remote_host}", &ctx.remote.ip().to_string())
-            .replace("{remote_addr}", &ctx.remote.to_string())
+            .replace("{remote_host}", &ctx.client_ip.to_string())
+            // Behind a trusted proxy the peer port belongs to the proxy, so
+            // `{remote_addr}` pairs the resolved client IP with it.
+            .replace(
+                "{remote_addr}",
+                &SocketAddr::new(ctx.client_ip, ctx.remote.port()).to_string(),
+            )
             .replace("{host}", host_header)
             .replace("{scheme}", ctx.scheme);
         if let (Ok(name), Ok(value)) = (
@@ -218,9 +237,18 @@ async fn forward_response(
     ctx: &ProxyContext<'_>,
 ) -> Response<ResponseBody> {
     let (parts, body) = response.into_parts();
+    // Only cache bodies whose size is declared and small enough to buffer:
+    // guessing by draining a larger stream would turn a working response into
+    // an error after the body had already been consumed.
+    let declared_length = parts
+        .headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok());
     let cacheable = parts.status == StatusCode::OK
         && !parts.headers.contains_key(header::SET_COOKIE)
-        && cacheable_ttl(&parts.headers).is_some();
+        && cacheable_ttl(&parts.headers).is_some()
+        && declared_length.is_some_and(|len| len <= MAX_CACHED_PROXY_BODY as u64);
 
     if cacheable {
         match collect_limited(body, MAX_CACHED_PROXY_BODY as u64).await {
@@ -306,6 +334,15 @@ fn cacheable_ttl(headers: &http::HeaderMap) -> Option<Duration> {
     None
 }
 
+/// Forwarding headers are rebuilt from scratch: copying the client's own copy
+/// alongside ours would let it appear first in the upstream's view.
+fn is_forwarding_header(name: &HeaderName) -> bool {
+    matches!(
+        name.as_str(),
+        "x-forwarded-for" | "x-forwarded-proto" | "x-forwarded-host"
+    )
+}
+
 pub fn is_hop_by_hop(name: &HeaderName) -> bool {
     matches!(
         name.as_str(),
@@ -344,9 +381,12 @@ where
     B: hyper::body::Body,
     B::Error: Into<crate::dataplane::BoxError>,
 {
-    let collected = http_body_util::Limited::new(body, limit as usize)
-        .collect()
+    let collected = http_body_util::Limited::new(body, limit as usize).collect();
+    // A client that stalls mid-body must not pin a connection (and its buffered
+    // bytes) forever.
+    let collected = tokio::time::timeout(BODY_READ_TIMEOUT, collected)
         .await
+        .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
         .map_err(|err| {
             if err.is::<http_body_util::LengthLimitError>() {
                 StatusCode::PAYLOAD_TOO_LARGE
@@ -355,6 +395,15 @@ where
             }
         })?;
     Ok(collected.to_bytes())
+}
+
+/// Methods that may safely be replayed on another upstream after a transport
+/// failure (RFC 9110 section 9.2.2).
+fn is_retryable(method: &Method) -> bool {
+    matches!(
+        *method,
+        Method::GET | Method::HEAD | Method::PUT | Method::DELETE | Method::OPTIONS | Method::TRACE
+    )
 }
 
 /// Bidirectional WebSocket tunnelling. The handshake is forwarded verbatim to
@@ -514,6 +563,16 @@ mod tests {
         assert!(is_websocket_upgrade(&headers));
         headers.insert(header::CONNECTION, HeaderValue::from_static("keep-alive"));
         assert!(!is_websocket_upgrade(&headers));
+    }
+
+    #[test]
+    fn retries_only_idempotent_methods() {
+        for method in [Method::GET, Method::HEAD, Method::PUT, Method::DELETE] {
+            assert!(is_retryable(&method), "{method} must be retryable");
+        }
+        for method in [Method::POST, Method::PATCH] {
+            assert!(!is_retryable(&method), "{method} must not be retried");
+        }
     }
 
     #[test]

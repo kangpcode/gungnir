@@ -1,9 +1,10 @@
 //! The request pipeline shared by the HTTP and HTTPS listeners.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwap;
 use bytes::Bytes;
@@ -11,9 +12,10 @@ use http::header::{self, HeaderValue};
 use http::{Request, Response, StatusCode};
 use hyper::body::Body;
 
-use crate::config::{normalize_host, Config};
+use crate::config::{normalize_host, Config, IpNet};
 use crate::controlplane::tls::TlsManager;
 use crate::dataplane::cache::Cache;
+use crate::dataplane::forwarded;
 use crate::dataplane::metrics::Metrics;
 use crate::dataplane::proxy::{self, ProxyClient, ProxyContext};
 use crate::dataplane::ratelimit::RateLimiter;
@@ -48,6 +50,9 @@ pub struct AppState {
     pub body_limit: u64,
     pub auto_https: bool,
     pub https_port: u16,
+    pub trusted_proxies: Vec<IpNet>,
+    /// Whether per-request access lines are emitted (off by default).
+    pub access_log: bool,
 }
 
 impl AppState {
@@ -64,12 +69,14 @@ impl AppState {
             router: Arc::new(ArcSwap::from_pointee(router)),
             tls,
             metrics: Arc::new(Metrics::new()),
-            cache: Arc::new(Cache::new(64 * 1024 * 1024)),
+            cache: Arc::new(Cache::new(config.global.cache_size)),
             limiter: Arc::new(RateLimiter::new()),
             client: Arc::new(ProxyClient::new()?),
             body_limit: config.global.body_limit,
             auto_https: config.global.auto_https,
             https_port: config.global.https_port,
+            trusted_proxies: config.global.trusted_proxies.clone(),
+            access_log: config.global.access_log,
         }))
     }
 
@@ -86,11 +93,35 @@ impl AppState {
     {
         self.metrics.record_request();
         let started = Instant::now();
-        let response = self.dispatch(req, scheme, remote).await;
-        self.metrics
-            .record_latency_us(started.elapsed().as_micros() as u64);
+        let method = req.method().clone();
+        // Only materialised when access logging is on: the log call is a no-op
+        // otherwise, so a disabled log costs no allocation here.
+        let path = if self.access_log {
+            req.uri().path().to_string()
+        } else {
+            String::new()
+        };
+        let request_id = request_id(req.headers());
+        let client = forwarded::client_ip(remote.ip(), req.headers(), &self.trusted_proxies);
+
+        let response = self.dispatch(req, scheme, remote, client).await;
+        let elapsed = started.elapsed();
+
+        self.metrics.record_latency_us(elapsed.as_micros() as u64);
         self.metrics.record_status(response.status().as_u16());
-        response
+        log_access(
+            self.access_log,
+            &AccessLine {
+                request_id: &request_id,
+                method: &method,
+                path: &path,
+                scheme,
+                status: response.status().as_u16(),
+                latency_us: elapsed.as_micros() as u64,
+                client,
+            },
+        );
+        attach_identifiers(response, &request_id)
     }
 
     async fn dispatch<B>(
@@ -98,6 +129,7 @@ impl AppState {
         req: Request<B>,
         scheme: Scheme,
         remote: SocketAddr,
+        client: IpAddr,
     ) -> Response<ResponseBody>
     where
         B: Body<Data = Bytes> + Send + 'static,
@@ -126,12 +158,7 @@ impl AppState {
         };
 
         if let Some(limit) = site.rate_limit {
-            let key = format!(
-                "{}|{}|{}",
-                normalize_host(&site.name),
-                route.prefix,
-                remote.ip()
-            );
+            let key = format!("{}|{}|{}", normalize_host(&site.name), route.prefix, client);
             if !self.limiter.check(key, limit.rate, limit.burst) {
                 self.metrics.record_rate_limited();
                 let mut response =
@@ -168,6 +195,8 @@ impl AppState {
                     cache: &self.cache,
                     metrics: &self.metrics,
                     remote,
+                    client_ip: client,
+                    trusted: &self.trusted_proxies,
                     scheme: scheme.as_str(),
                     strip: if route.strip_prefix {
                         Some(route.prefix.as_str())
@@ -183,6 +212,81 @@ impl AppState {
         apply_site_headers(&mut response, &site, route);
         response
     }
+}
+
+/// Accepts a client-supplied request id when it is safe to echo, otherwise
+/// mints one. Ids are cheap to generate and correlate logs with responses.
+fn request_id(headers: &http::HeaderMap) -> HeaderValue {
+    const NAME: &str = "x-request-id";
+    if let Some(value) = headers.get(NAME) {
+        let bytes = value.as_bytes();
+        let safe = !bytes.is_empty()
+            && bytes.len() <= 64
+            && bytes.iter().all(|b| (0x21..=0x7e).contains(b));
+        if safe {
+            return value.clone();
+        }
+    }
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos() as u64)
+        .unwrap_or_default();
+    HeaderValue::from_str(&format!("{nanos:016x}{seq:08x}"))
+        .unwrap_or_else(|_| HeaderValue::from_static("0"))
+}
+
+fn attach_identifiers(
+    mut response: Response<ResponseBody>,
+    request_id: &HeaderValue,
+) -> Response<ResponseBody> {
+    response.headers_mut().insert(
+        header::HeaderName::from_static("x-request-id"),
+        request_id.clone(),
+    );
+    response
+        .headers_mut()
+        .entry(header::SERVER)
+        .or_insert_with(|| HeaderValue::from_static("gungnir"));
+    response
+}
+
+/// One structured access-log line.
+struct AccessLine<'a> {
+    request_id: &'a HeaderValue,
+    method: &'a http::Method,
+    path: &'a str,
+    scheme: Scheme,
+    status: u16,
+    latency_us: u64,
+    client: IpAddr,
+}
+
+fn log_access(enabled: bool, line: &AccessLine<'_>) {
+    if !enabled {
+        return;
+    }
+    let AccessLine {
+        request_id,
+        method,
+        path,
+        scheme,
+        status,
+        latency_us,
+        client,
+    } = *line;
+    tracing::info!(
+        target: "gungnir::access",
+        request_id = %request_id.to_str().unwrap_or("-"),
+        method = %method,
+        path = %path,
+        scheme = %scheme.as_str(),
+        status,
+        latency_us,
+        client = %client,
+        "request"
+    );
 }
 
 fn apply_site_headers(
@@ -269,6 +373,59 @@ fn redirect_to_https(host: &str, uri: &http::Uri, https_port: u16) -> Response<R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Counts emitted tracing events so the access-log switch can be tested
+    /// without a real log sink.
+    #[derive(Clone, Default)]
+    struct EventCounter(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl tracing::Subscriber for EventCounter {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, _event: &tracing::Event<'_>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    fn access_events(enabled: bool) -> usize {
+        let counter = EventCounter::default();
+        let dispatch = tracing::Dispatch::new(counter.clone());
+        tracing::dispatcher::with_default(&dispatch, || {
+            log_access(
+                enabled,
+                &AccessLine {
+                    request_id: &HeaderValue::from_static("req-1"),
+                    method: &http::Method::GET,
+                    path: "/hello",
+                    scheme: Scheme::Http,
+                    status: 200,
+                    latency_us: 42,
+                    client: IpAddr::from([127, 0, 0, 1]),
+                },
+            );
+        });
+        counter.0.load(Ordering::SeqCst)
+    }
+
+    #[test]
+    fn access_log_is_off_unless_the_config_enables_it() {
+        assert_eq!(access_events(false), 0);
+        assert_eq!(access_events(true), 1);
+    }
 
     #[test]
     fn only_valid_acme_tokens_are_accepted() {

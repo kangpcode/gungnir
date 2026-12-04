@@ -8,8 +8,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use super::ast::{
-    Config, GlobalConfig, HealthCheck, LbPolicy, ProxyConfig, RateLimitConfig, Route, RouteAction,
-    SiteConfig, StaticConfig, TlsMode,
+    Config, GlobalConfig, HealthCheck, IpNet, LbPolicy, ProxyConfig, RateLimitConfig, Route,
+    RouteAction, SiteConfig, StaticConfig, TlsMode,
 };
 use super::lexer::{lex, Token, TokenKind};
 use super::ConfigError;
@@ -224,6 +224,9 @@ fn apply_global(global: &mut GlobalConfig, dir: &Directive) -> Result<(), Config
         "http3" => {
             global.http3 = parse_on_off(dir)?;
         }
+        "access_log" => {
+            global.access_log = parse_on_off(dir)?;
+        }
         "email" => {
             global.email = Some(expect_arg(dir, 0, "email <address>")?.to_string());
         }
@@ -245,6 +248,27 @@ fn apply_global(global: &mut GlobalConfig, dir: &Directive) -> Result<(), Config
             global.body_limit = raw
                 .parse()
                 .map_err(|_| pos(format!("invalid body_limit `{raw}`")))?;
+        }
+        "cache_size" => {
+            let raw = expect_arg(dir, 0, "cache_size <bytes>")?;
+            global.cache_size = raw
+                .parse()
+                .map_err(|_| pos(format!("invalid cache_size `{raw}`")))?;
+        }
+        "trusted_proxies" => {
+            if dir.args.is_empty() {
+                return Err(pos(
+                    "expected `trusted_proxies <ip|cidr> [<ip|cidr> ...]`".to_string()
+                ));
+            }
+            for raw in &dir.args {
+                let net = IpNet::parse(raw).ok_or_else(|| {
+                    pos(format!(
+                        "invalid trusted_proxies entry `{raw}` (expected an IP or CIDR block)"
+                    ))
+                })?;
+                global.trusted_proxies.push(net);
+            }
         }
         other => return Err(pos(format!("unknown global directive `{other}`"))),
     }
@@ -675,6 +699,44 @@ app.example.com {
     file_server
 }
 "#;
+
+    #[test]
+    fn parses_hardening_globals() {
+        let src = "{\n cache_size 1048576\n trusted_proxies 10.0.0.0/8 192.168.1.5 ::1\n access_log on\n}\n\nexample.com {\n tls off\n root /tmp\n file_server\n}\n";
+        let config = parse(src).expect("must parse");
+        assert_eq!(config.global.cache_size, 1_048_576);
+        assert_eq!(config.global.trusted_proxies.len(), 3);
+        assert!(config.global.access_log);
+
+        let rendered = crate::config::format(&config);
+        assert!(rendered.contains("trusted_proxies 10.0.0.0/8 192.168.1.5 ::1"));
+        assert!(rendered.contains("access_log on"));
+        let reparsed = parse(&rendered).expect("formatted output must parse");
+        assert_eq!(reparsed.global, config.global);
+    }
+
+    #[test]
+    fn access_log_defaults_to_off_and_rejects_bad_values() {
+        let src = "example.com {\n tls off\n root /tmp\n file_server\n}\n";
+        let config = parse(src).expect("must parse");
+        assert!(!config.global.access_log);
+
+        let off = "{\n access_log off\n}\n\nexample.com {\n tls off\n root /tmp\n file_server\n}\n";
+        assert!(!parse(off).expect("must parse").global.access_log);
+
+        let bad =
+            "{\n access_log maybe\n}\n\nexample.com {\n tls off\n root /tmp\n file_server\n}\n";
+        assert!(parse(bad).is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_trusted_proxies() {
+        let src =
+            "{\n trusted_proxies 10.0.0.0/33\n}\n\nexample.com {\n tls off\n file_server\n}\n";
+        assert!(parse(src).is_err());
+        let src = "{\n trusted_proxies\n}\n\nexample.com {\n tls off\n file_server\n}\n";
+        assert!(parse(src).is_err());
+    }
 
     #[test]
     fn parses_full_configuration() {

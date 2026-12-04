@@ -75,6 +75,9 @@ fn validate_global(global: &GlobalConfig) -> Result<(), ConfigError> {
     if global.body_limit == 0 {
         return Err(ConfigError::global("body_limit must be greater than zero"));
     }
+    if global.cache_size == 0 {
+        return Err(ConfigError::global("cache_size must be greater than zero"));
+    }
     if !(global.acme_ca.starts_with("https://") || global.acme_ca.starts_with("http://")) {
         return Err(ConfigError::global(format!(
             "invalid acme_ca `{}` (expected an http(s) directory URL)",

@@ -24,6 +24,16 @@ use crate::dataplane::app::{AppState, Scheme};
 use crate::dataplane::http3::Http3Server;
 use crate::dataplane::{body_full, text_response, ResponseBody};
 
+/// How long a graceful shutdown waits for in-flight requests.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// HTTP/2 tuning: enough concurrency for a busy edge without letting a single
+/// connection consume unbounded memory.
+const H2_MAX_CONCURRENT_STREAMS: u32 = 512;
+const H2_STREAM_WINDOW: u32 = 1024 * 1024;
+const H2_CONNECTION_WINDOW: u32 = 4 * 1024 * 1024;
+const H2_MAX_HEADER_LIST: u32 = 64 * 1024;
+
 /// A configured server instance.
 #[derive(Clone)]
 pub struct Server {
@@ -161,7 +171,15 @@ pub async fn run_with_drain(server: Arc<Server>, shutdown: watch::Receiver<bool>
     tokio::join!(http_future, https_future, admin_future, quic_future);
 
     tracing::info!("listeners stopped, draining active connections");
-    graceful.shutdown().await;
+    // Bounded drain: a WebSocket or a half-open request must not keep the
+    // process alive indefinitely.
+    let drained = tokio::time::timeout(DRAIN_TIMEOUT, graceful.shutdown()).await;
+    if drained.is_err() {
+        tracing::warn!(
+            timeout_secs = DRAIN_TIMEOUT.as_secs(),
+            "drain timed out, closing remaining connections"
+        );
+    }
     Ok(())
 }
 
@@ -282,7 +300,12 @@ async fn serve_connection<IO>(
         .http2()
         .timer(TokioTimer::new())
         .keep_alive_interval(Some(Duration::from_secs(30)))
-        .keep_alive_timeout(Duration::from_secs(20));
+        .keep_alive_timeout(Duration::from_secs(20))
+        .max_concurrent_streams(H2_MAX_CONCURRENT_STREAMS)
+        .initial_stream_window_size(H2_STREAM_WINDOW)
+        .initial_connection_window_size(H2_CONNECTION_WINDOW)
+        .adaptive_window(true)
+        .max_header_list_size(H2_MAX_HEADER_LIST);
     let connection = builder.serve_connection_with_upgrades(TokioIo::new(io), service);
     if let Err(err) = watcher.watch(connection).await {
         tracing::debug!(error = %err, "connection closed with error");

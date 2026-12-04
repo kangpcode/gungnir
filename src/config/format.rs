@@ -26,6 +26,19 @@ pub fn format(config: &Config) -> String {
         let _ = writeln!(out, "    admin_port {port}");
     }
     let _ = writeln!(out, "    body_limit {}", g.body_limit);
+    let _ = writeln!(out, "    cache_size {}", g.cache_size);
+    if g.access_log {
+        let _ = writeln!(out, "    access_log on");
+    }
+    if !g.trusted_proxies.is_empty() {
+        let list = g
+            .trusted_proxies
+            .iter()
+            .map(|net| net.to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let _ = writeln!(out, "    trusted_proxies {list}");
+    }
     out.push_str("}\n");
 
     for site in &config.sites {
